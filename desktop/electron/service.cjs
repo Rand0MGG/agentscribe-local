@@ -14,6 +14,7 @@ class Service extends EventEmitter {
     this.decoder = new StringDecoder('utf8');
     this.closed = false;
     this.ready = false;
+    this.preferencesError = '';
     this.stderr = '';
     const { nativeHost = false, ...spawnOptions } = options;
     this.child = spawn(python, [...(nativeHost ? ['--python'] : []), '-u', '-m', 'linguaflow.desktop_service', ...args], {
@@ -25,9 +26,9 @@ class Service extends EventEmitter {
     this.child.stderr.on('data', chunk => { this.stderr = (this.stderr + chunk.toString('utf8')).slice(-4000); });
     this.child.stdin.on('error', error => this.fail(error));
     this.child.on('error', error => this.fail(error));
-    this.child.on('exit', (code, signal) => {
+    this.child.on('close', (code, signal) => {
       this.closed = true;
-      this.fail(new Error(`本地后台已退出（${code ?? signal}）。已有录音保留，请重新打开应用。`));
+      this.fail(new Error(this.preferencesError || `本地后台已退出（${code ?? signal}）。已有录音保留，请重新打开应用。`));
       this.emit('exit', { code, signal });
     });
   }
@@ -54,6 +55,11 @@ class Service extends EventEmitter {
         // Once durable shutdown completes, release the protocol reader before
         // waiting for Python's actual process exit.
         if (value.event === 'closed' && this.child.stdin.writable) this.child.stdin.end();
+        if (!this.ready && value.event === 'preferences-error' && typeof value.data?.message === 'string') {
+          this.preferencesError = value.data.message;
+          this.fail(new Error(this.preferencesError));
+          continue;
+        }
         if (value.event === 'ready') {
           if (value.data?.protocol !== VERSION) {
             this.fail(new Error('桌面与后台协议版本不一致。'));

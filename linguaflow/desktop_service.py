@@ -23,7 +23,7 @@ from .desktop_library import DesktopLibrary
 from .desktop_models import DesktopModels
 from .desktop_protocol import CONTRACT, validate_params
 from .events import Connection, Dispatcher, Owner, Signal, Timer, Worker
-from .library import default_recording_name
+from .library import Library, default_recording_name
 from .library_access import (
     check_library_access,
     check_library_migration,
@@ -52,7 +52,7 @@ from .recording_workflow import (
     recording_field,
 )
 from .runtime_paths import packaged, resource_root
-from .settings_store import SettingsStore
+from .settings_store import InvalidPreferences, SettingsStore
 from .source_preview import preview_captions
 from .transcript import Transcript
 
@@ -962,6 +962,7 @@ def main():
     parser.add_argument('--library', type=Path)
     parser.add_argument('--persist-library', action='store_true')
     parser.add_argument('--preferences', type=Path)
+    parser.add_argument('--recover-preferences', action='store_true')
     parser.add_argument('--no-audio', action='store_true')
     args = parser.parse_args()
     transport = sys.stdout
@@ -982,18 +983,38 @@ def main():
         app.native_pump = cocoa_pump()
     from .frontend_switch import context
     saved = context()
-    prefs = (SettingsStore(str(args.preferences), SettingsStore.Format.IniFormat) if args.preferences else
-             SettingsStore(saved['preferences'], SettingsStore.Format(saved.get('preferences_format', 1))) if saved.get('preferences') else None)
+    if args.recover_preferences and not (args.persist_library and args.library and args.library.is_absolute()):
+        parser.error('恢复偏好需要明确选择原录音库。')
+    if args.preferences:
+        store_args = str(args.preferences), SettingsStore.Format.IniFormat
+    elif saved.get('preferences'):
+        store_args = saved['preferences'], SettingsStore.Format(saved.get('preferences_format', 1))
+    else:
+        store_args = 'LinguaFlow', 'LocalCaptions'
+    try:
+        prefs = SettingsStore(*store_args)
+    except InvalidPreferences as exc:
+        message = str(exc)
+        if args.recover_preferences:
+            try:
+                library = Library(args.library, require_existing=True)
+                exc.recover(library.root)
+                prefs = SettingsStore(*store_args)
+                message = ''
+            except (OSError, ValueError) as recovery_error:
+                message = f'{exc} 恢复未完成：{recovery_error}'
+        if message:
+            frame = {'event': 'preferences-error', 'data': {'message': message}}
+            transport.write(json.dumps(frame, ensure_ascii=True) + '\n')
+            transport.flush()
+            raise SystemExit(1)
     service = DesktopService(library_root=args.library or saved.get('library'), prefs=prefs,
                              no_audio=args.no_audio or saved.get('no_audio', False))
     if args.persist_library:
         if not args.library:
             raise ValueError('恢复保存位置需要明确选择目录。')
-        previous_root = service.prefs.value('library_directory')
-        service.prefs.setValue('library_directory', str(service.library.root))
-        service.prefs.sync()
-        if service.prefs.status().value != 0:
-            service.prefs.setValue('library_directory', previous_root)
+        selected = str(service.library.root)
+        if service.prefs.value('library_directory') != selected and not service.prefs.commit_value('library_directory', selected):
             raise OSError('无法保存新位置，请检查配置目录权限。')
     if saved.get('recording'):
         service.open_recording(saved['recording'])

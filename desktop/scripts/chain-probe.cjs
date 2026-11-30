@@ -147,6 +147,30 @@ async function main() {
  await recoveryPage.screenshot({path:path.join(evidence,'startup-recovered.png')});
  await closeWorkspace(app,recoveryPage);app=null;
  passed.push('failed library startup chooses, validates and persists a new directory while preserving originals');
+
+ const damagedPrefs=path.join(fixture,'damaged-preferences.json');
+ const damaged='{"unfinished":';
+ fs.writeFileSync(damagedPrefs,damaged);
+ app=await electron.launch({executablePath:require('electron'),args:[path.join(root,'desktop'),'--no-audio'],env:{...process.env,
+  HF_HOME:path.join(fixture,'hf'),AGENTSCRIBE_DESKTOP_PYTHON:python,AGENTSCRIBE_DESKTOP_PREFERENCES:damagedPrefs,
+  AGENTSCRIBE_DESKTOP_PROFILE:path.join(fixture,'damaged-profile'),AGENTSCRIBE_AUDIO_GUARD_LOG:path.join(fixture,'blocked.log'),
+  AGENTSCRIBE_LOG_DIR:path.join(fixture,'recovery-logs'),AGENTSCRIBE_CHAIN_FIXTURE:fixture,PYTHONPATH:[fixture,root].join(path.delimiter)}});
+ const damagedPage=await app.firstWindow();
+ const chooseOriginal=damagedPage.getByRole('button',{name:'选择原录音库并恢复设置',exact:true});
+ await chooseOriginal.waitFor();
+ assert((await damagedPage.getByRole('alert').innerText()).includes(damagedPrefs));
+ await app.evaluate(({dialog})=>{dialog.showOpenDialog=async()=>({canceled:true,filePaths:[]});});
+ await chooseOriginal.click();
+ assert.equal(fs.readFileSync(damagedPrefs,'utf8'),damaged);
+ await app.evaluate(({dialog},target)=>{dialog.showOpenDialog=async()=>({canceled:false,filePaths:[target]});},recovered);
+ await chooseOriginal.click();
+ await damagedPage.getByRole('button',{name:'设置',exact:true}).waitFor();
+ assert.equal((await damagedPage.evaluate(()=>window.agentScribe.request('bootstrap'))).root,recovered);
+ const backups=fs.readdirSync(fixture).filter(name=>name.startsWith('damaged-preferences.json.')&&name.endsWith('.bak'));
+ assert.equal(backups.length,1);
+ assert.equal(fs.readFileSync(path.join(fixture,backups[0]),'utf8'),damaged);
+ await closeWorkspace(app,damagedPage);app=null;
+ passed.push('corrupt preferences show the file, allow cancellation, preserve a backup and reopen the chosen library');
  assert(!fs.existsSync(path.join(fixture,'blocked.log')));
  fs.writeFileSync(path.join(evidence,'result.json'),JSON.stringify({passed,fixture,errors,native_audio_attempts:0},null,2));console.log(JSON.stringify({passed,fixture},null,2));
 }

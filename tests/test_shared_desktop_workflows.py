@@ -273,3 +273,72 @@ def test_cancel_wait_requires_new_install_confirmation(desktop, monkeypatch):
     assert desktop.native_updater.last_event['stage'] == 'ready'
     desktop._clock()
     install.assert_not_called()
+
+
+@pytest.mark.p1
+def test_late_migration_cancel_preserves_source_and_allows_retry(desktop, tmp_path, monkeypatch):
+    from threading import Event
+
+    from linguaflow import library_migration
+    item = desktop.library.create('inbox', {}, '取消边界')
+    source = desktop.library.root
+    original = desktop.library.directory(item['id']) / 'session.json'
+    before = original.read_bytes()
+    target = tmp_path / 'target'
+    at_journal, resume = Event(), Event()
+    write = library_migration.atomic_write
+
+    def hold_journal(path, *args, **kwargs):
+        if path.name == '.agentscribe-migration.json':
+            at_journal.set()
+            assert resume.wait(10)
+        return write(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(library_migration, 'atomic_write', hold_journal)
+        desktop.migrate_library(str(target))
+        try:
+            assert at_journal.wait(10)
+            desktop.cancel_migration()
+        finally:
+            resume.set()
+            drain(desktop)
+    assert desktop.library.root == source and original.read_bytes() == before
+    assert desktop.prefs.value('library_directory') != str(target)
+    assert not desktop.library_workflow.locks
+    desktop.migrate_library(str(target))
+    drain(desktop)
+    assert desktop.library.root == target
+    assert (desktop.library.directory(item['id']) / 'session.json').read_bytes() == before
+
+
+@pytest.mark.p1
+def test_committed_migration_rejects_user_cancel_and_finishes(desktop, tmp_path, monkeypatch):
+    from threading import Event
+
+    from linguaflow import library_migration
+    item = desktop.library.create('inbox', {}, '提交后')
+    target = tmp_path / 'new'
+    cleaning, resume = Event(), Event()
+    finish = library_migration.finish_migration
+
+    def hold_cleanup(*args):
+        cleaning.set()
+        assert resume.wait(10)
+        return finish(*args)
+
+    monkeypatch.setattr(library_migration, 'finish_migration', hold_cleanup)
+    desktop.migrate_library(str(target))
+    try:
+        deadline = time.monotonic() + 10
+        while not cleaning.is_set():
+            QCoreApplication.instance().process()
+            assert time.monotonic() < deadline
+            time.sleep(.005)
+        with pytest.raises(ValueError, match='无法取消'):
+            desktop.cancel_migration()
+        assert desktop.prefs.value('library_directory') == str(target)
+    finally:
+        resume.set()
+        drain(desktop)
+    assert desktop.library.directory(item['id']).is_dir() and not desktop.library_workflow.locks

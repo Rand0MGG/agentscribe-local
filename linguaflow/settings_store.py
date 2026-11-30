@@ -10,6 +10,38 @@ from enum import IntEnum
 from pathlib import Path
 
 
+class InvalidPreferences(ValueError):
+    def __init__(self, source, destination, original):
+        super().__init__(f'偏好文件格式无效：{source}。请选择原录音库以备份损坏文件并恢复设置。')
+        self.source, self.destination, self.original = source, destination, original
+
+    def recover(self, library):
+        from hashlib import sha256
+
+        from .file_lock import FileLock
+        from .storage_io import atomic_write
+
+        path = self.destination
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lock = FileLock(str(path) + '.lock')
+        if not lock.tryLock(2000):
+            raise OSError('偏好文件正由另一个进程使用，请稍后重试。')
+        try:
+            if self.source.read_bytes() != self.original or (path != self.source and path.exists()):
+                raise ValueError('偏好文件已变化，请重新打开应用再检查。')
+            if path == self.source:
+                backup = path.with_name(f'{path.name}.{sha256(self.original).hexdigest()[:16]}.bak')
+                try:
+                    atomic_write(backup, self.original, exclusive=True)
+                except FileExistsError:
+                    if backup.is_symlink() or backup.read_bytes() != self.original:
+                        raise OSError(f'备份位置已有其他内容，请检查 {backup} 后重试。') from None
+            content = json.dumps({'library_directory': str(library)}, ensure_ascii=False).encode('utf-8')
+            atomic_write(path, content, exclusive=(path != self.source))
+        finally:
+            lock.unlock()
+
+
 class SettingsStore:
     class Format(IntEnum):
         NativeFormat = 0
@@ -49,9 +81,14 @@ class SettingsStore:
                 self.values = {}
 
     def _read_json(self, path=None):
-        value = json.loads((path or self.path).read_text(encoding='utf-8'), object_hook=self._decode)
-        if not isinstance(value, dict):
-            raise ValueError('设置文件格式无效；原文件已保留。')
+        source = path or self.path
+        original = source.read_bytes()
+        try:
+            value = json.loads(original.decode('utf-8'), object_hook=self._decode)
+            if not isinstance(value, dict):
+                raise ValueError('配置根节点应为对象')
+        except (ValueError, TypeError) as exc:
+            raise InvalidPreferences(source, self.path, original) from exc
         return value
 
     @staticmethod

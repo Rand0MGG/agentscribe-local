@@ -187,8 +187,9 @@ class DesktopLibrary:
 
     def restore(self, token):
         self._idle()
-        self.library.restore_deleted(token)
+        restored = self.library.restore_deleted(token)
         self.refresh()
+        self.emit('notice', {'text': f'已恢复到：{restored.relative_to(self.library.root)}'})
         return self.deleted()
 
     def purge(self, token):
@@ -283,8 +284,12 @@ class DesktopLibrary:
         self.changed()
 
     def cancel_migration(self):
+        if not (self.pending_library or self.migration.busy or self.closing):
+            raise ValueError('当前没有可取消的迁移，请检查录音保存位置。')
         self.pending_library = None
         if self.migration.busy:
+            if self.migration.cleaning and not self.closing:
+                raise ValueError('新保存位置已生效，正在清理旧副本，无法取消迁移。')
             self.migration.cancel()
         self.changed()
 

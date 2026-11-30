@@ -90,3 +90,63 @@ def test_generated_contract_check_handles_checkout_line_endings(tmp_path, line_e
         assert result.returncode != 0 and '桌面接口类型已过期' in result.stderr
     # The build gate is read-only, even on CRLF and rejected content.
     assert (generated.read_bytes() if generated.exists() else None) == original
+
+
+@pytest.mark.p1
+@pytest.mark.parametrize('bad', [b'{"incomplete":', b'[]'])
+def test_bridge_recovers_original_library_and_preserves_broken_preferences(tmp_path, bad):
+    import sys
+
+    from linguaflow.library import Library
+    lib = Library(tmp_path / '自选录音库')
+    item = lib.create('inbox', {}, '原课堂')
+    original = (lib.directory(item['id']) / 'session.json').read_bytes()
+    prefs = tmp_path / 'preferences.json'
+    prefs.write_bytes(bad)
+    program = r"""
+const assert = require('node:assert/strict');
+const { once } = require('node:events');
+const fs = require('node:fs');
+const { Service } = require('./desktop/electron/service.cjs');
+const [python, prefs, library] = process.argv.slice(1);
+(async () => {
+  const args = ['--no-audio', '--preferences', prefs];
+  const broken = new Service(python, args);
+  const faults = [];
+  broken.on('fault', message => faults.push(message));
+  const exited = once(broken, 'exit');
+  await exited;
+  assert.ok(faults.some(message => message.includes(prefs) && message.includes('原录音库')));
+  const bytes = fs.readFileSync(prefs);
+  const empty = require('node:path').join(require('node:path').dirname(prefs), 'empty');
+  fs.mkdirSync(empty);
+  const wrong = new Service(python, [...args, '--library', empty, '--persist-library', '--recover-preferences']);
+  await once(wrong, 'exit');
+  assert.match(wrong.preferencesError, /请选择原录音库/);
+  assert.deepEqual(fs.readFileSync(prefs), bytes);
+  assert.deepEqual(fs.readdirSync(empty), []);
+  const restore = new Service(python, [...args, '--library', library, '--persist-library', '--recover-preferences']);
+  try {
+    const result = await restore.request('bootstrap');
+    assert.equal(result.root, library);
+    assert.ok(result.library.sessions.some(recording => recording.name === '原课堂'));
+  } finally {
+    restore.child.stdin.end();
+    await restore.finished;
+  }
+  assert.equal(JSON.parse(fs.readFileSync(prefs)).library_directory, library);
+  const fresh = new Service(python, args);
+  try {
+    assert.equal((await fresh.request('bootstrap')).root, library);
+  } finally {
+    fresh.child.stdin.end();
+    await fresh.finished;
+  }
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    root = Path(__file__).resolve().parents[1]
+    subprocess.run(['node', '-e', program, sys.executable, str(prefs), str(lib.root)],
+                   cwd=root, check=True, timeout=40)
+    backups = list(tmp_path.glob('preferences.json.*.bak'))
+    assert len(backups) == 1 and backups[0].read_bytes() == bad
+    assert (lib.directory(item['id']) / 'session.json').read_bytes() == original

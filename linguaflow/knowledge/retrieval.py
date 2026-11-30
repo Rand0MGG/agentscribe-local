@@ -2,9 +2,15 @@
 import re
 from collections import Counter
 
+_FULLWIDTH_WORD = re.compile(r'[Ａ-Ｚａ-ｚ０-９＿]')
+
+
+def fold_width(text):
+    return _FULLWIDTH_WORD.sub(lambda match: chr(ord(match[0]) - 0xFEE0), text)
+
 
 def tokens(text):
-    words = re.findall(r'[a-zA-Z0-9_]+|[\u3400-\u9fff]+', text.casefold())
+    words = re.findall(r'[a-zA-Z0-9_]+|[\u3400-\u9fff]+', fold_width(text).casefold())
     return Counter(token for word in words for token in (
         [word] if word.isascii() or len(word) == 1 else [word[i:i+2] for i in range(len(word)-1)]))
 
@@ -29,7 +35,9 @@ def visual_excerpt(source, query='', quotes=()):
         return source
     anchors = [text.find(quote) for quote in quotes if quote and quote in text]
     if not anchors:
-        anchors = [text.casefold().find(word) for word in tokens(query) if word in text.casefold()]
+        searchable = fold_width(text)  # one code point per original character
+        anchors = [match.start() for word in tokens(query)
+                   if (match := re.search(re.escape(word), searchable, re.IGNORECASE | re.ASCII))]
     start = max(0, min(anchors, default=0) - 80)
     excerpt = text[start:].encode('utf-8')[:2000].decode('utf-8', errors='ignore')
     return {**source, 'text': excerpt, 'text_excerpt': True, 'text_offset': start, 'total_chars': len(text)}

@@ -457,3 +457,18 @@ def test_moved_draft_refreshes_its_bound_course_not_destination_glossary(recordi
     course['terms'] = [{'canonical': 'new-term', 'approved': True}]
     write_json(library.root, path, course)
     assert session_context(library, item['id'])['terms'] == ('new-term',)
+
+
+@pytest.mark.p2
+def test_fullwidth_search_and_visual_offsets_preserve_original_text():
+    from linguaflow.knowledge.retrieval import rank_sources, visual_excerpt
+    text = '前' * 800 + 'ＣＬＩＰ２' + '后' * 800
+    sources = {'wide': {'text': text, 'evidence_type': 'visual'}, 'ascii': {'text': 'clip2'},
+               'other': {'text': '𝐂𝐋𝐈𝐏𝟐'}}
+    for query in ('ＣＬＩＰ２', 'clip2'):
+        assert rank_sources(query, sources) == ['wide', 'ascii']
+        excerpt = visual_excerpt(sources['wide'], query)
+        assert 'ＣＬＩＰ２' in excerpt['text']
+        offset = excerpt['text_offset']
+        assert text[offset:offset + len(excerpt['text'])] == excerpt['text']
+    assert sources['wide']['text'] == text

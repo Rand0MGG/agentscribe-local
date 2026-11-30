@@ -328,3 +328,79 @@ assert not any(n.startswith('PySide6') for n in sys.modules)
     result = subprocess.run([sys.executable,'-c',program,str(tmp_path)],capture_output=True,text=True,timeout=15,
                             env={**os.environ,'AGENTSCRIBE_LOG_DIR':str(tmp_path/'logs')})
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.p0
+def test_lock_write_failure_releases_only_own_lock_and_reports_io(tmp_path, monkeypatch):
+    from linguaflow.library_access import acquire_library_migration_lock
+    path = tmp_path / '.library-migration.lock'
+    with monkeypatch.context() as patch:
+        def fail(_):
+            raise OSError('disk full')
+        patch.setattr(os, 'fsync', fail)
+        with pytest.raises(OSError, match='disk full'):
+            acquire_library_migration_lock(tmp_path)
+    assert not path.exists()
+    lock = acquire_library_migration_lock(tmp_path)
+    try:
+        original = path.read_bytes()
+        with pytest.raises(ValueError, match='其他窗口'):
+            acquire_library_migration_lock(tmp_path)
+        assert path.read_bytes() == original
+    finally:
+        lock.unlock()
+
+
+@pytest.mark.p0
+def test_invalid_preferences_recovery_preserves_bytes_on_error_or_concurrent_edit(tmp_path, monkeypatch):
+    from linguaflow import storage_io
+    from linguaflow.settings_store import InvalidPreferences
+    path = tmp_path / 'prefs.json'
+    path.write_bytes(b'{bad')
+    with pytest.raises(InvalidPreferences) as caught:
+        SettingsStore(path, 1)
+    write = storage_io.atomic_write
+
+    def fail_backup(target, *args, **kwargs):
+        if target.suffix == '.bak':
+            raise OSError('disk full')
+        return write(target, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storage_io, 'atomic_write', fail_backup)
+        with pytest.raises(OSError, match='disk full'):
+            caught.value.recover(tmp_path)
+    assert path.read_bytes() == b'{bad'
+    path.write_bytes(b'{"custom":"repaired"}')
+    with pytest.raises(ValueError, match='已变化'):
+        caught.value.recover(tmp_path)
+    assert path.read_bytes() == b'{"custom":"repaired"}' and not list(tmp_path.glob('*.bak'))
+
+
+@pytest.mark.p0
+def test_lock_initialization_failure_preserves_replacement_owner(tmp_path, monkeypatch):
+    path = tmp_path / '.library-migration.lock'
+    original_open = Path.open
+    other = tmp_path / 'another-owner'
+    other.write_bytes(b'other owner')
+
+    class ReplaceOnClose:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __enter__(self):
+            return self.stream
+
+        def __exit__(self, *_):
+            self.stream.close()
+            os.replace(other, path)
+            raise OSError('late write failure')
+
+    def replace_on_close(target, mode='r', *args, **kwargs):
+        stream = original_open(target, mode, *args, **kwargs)
+        return ReplaceOnClose(stream) if target == path and mode == 'xb' else stream
+
+    monkeypatch.setattr(Path, 'open', replace_on_close)
+    with pytest.raises(OSError, match='late write failure'):
+        FileLock(path).tryLock()
+    assert path.read_bytes() == b'other owner'

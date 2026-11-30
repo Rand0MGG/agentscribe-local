@@ -265,10 +265,15 @@ ipcMain.handle('desktop:request', async (event, request) => {
   if (method === 'app.help') { await shell.openExternal('https://github.com/Rand0MGG/agentscribe-local/blob/main/docs/WORKSPACE.md'); return; }
   if (method === 'app.releases') { await shell.openExternal('https://github.com/Rand0MGG/agentscribe-local/releases'); return; }
   if (method === 'library.recover') {
-    if (bootstrapped || !service?.closed) throw new Error('当前后台仍在运行，请在设置中更改保存位置。');
-    const result = await dialog.showOpenDialog(window, { title: '选择可用的录音保存位置', properties: ['openDirectory', 'createDirectory'] });
-    if (result.canceled || !result.filePaths[0]) return { cancelled: true };
-    restartService(result.filePaths[0]);
+    const failed = service;
+    if (failed?.preferencesError && !failed.closed) await failed.finished;
+    if (bootstrapped || !failed?.closed || service !== failed) throw new Error('当前后台仍在运行，请在设置中更改保存位置。');
+    const recoverPreferences = Boolean(failed.preferencesError);
+    const result = await dialog.showOpenDialog(window, recoverPreferences
+      ? { title: '选择原录音库，备份损坏的偏好文件并恢复默认设置', buttonLabel: '备份并恢复设置', properties: ['openDirectory'] }
+      : { title: '选择可用的录音保存位置', properties: ['openDirectory', 'createDirectory'] });
+    if (result.canceled || !result.filePaths[0] || service !== failed) return { cancelled: true };
+    restartService(result.filePaths[0], recoverPreferences);
     window.webContents.reload();
     return;
   }
@@ -345,12 +350,13 @@ else {
     // Explicit development/test overrides. The renderer cannot choose these paths.
     if (process.env.AGENTSCRIBE_DESKTOP_LIBRARY) args.push('--library', process.env.AGENTSCRIBE_DESKTOP_LIBRARY);
     if (process.env.AGENTSCRIBE_DESKTOP_PREFERENCES) args.push('--preferences', process.env.AGENTSCRIBE_DESKTOP_PREFERENCES);
-    restartService = library => {
+    restartService = (library, recoverPreferences = false) => {
       const launchArgs = [...args];
       if (library) {
         const index = launchArgs.indexOf('--library');
         if (index >= 0) launchArgs.splice(index, 2);
         launchArgs.push('--library', library, '--persist-library');
+        if (recoverPreferences) launchArgs.push('--recover-preferences');
       }
       fault = '';
       const nativeHost = process.env.AGENTSCRIBE_PACKAGED === '1';

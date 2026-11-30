@@ -9,6 +9,11 @@ from pathlib import Path
 import psutil
 
 from .os_lock import exclusive_lock
+from .storage_io import Directory, identity, remove_owned
+
+
+class _GuardBusy(BlockingIOError):
+    pass
 
 
 class FileLock:
@@ -31,31 +36,44 @@ class FileLock:
                     guard.enter_context(exclusive_lock(stream))
                     break
                 except OSError as exc:
-                    if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK) or time.monotonic() >= deadline:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
                         raise
+                    if time.monotonic() >= deadline:
+                        raise _GuardBusy(*exc.args) from exc
                     time.sleep(.005)
             yield
 
     def _acquire(self):
         try:
-            with self.path.open("xb") as stream:
-                stream.write(f"{os.getpid()}\n{psutil.Process().name()}\n{socket.gethostname()}\n".encode())
-                stream.flush()
-                os.fsync(stream.fileno())
-                self.identity = os.fstat(stream.fileno()).st_ino
-            return True
+            stream = self.path.open("xb")
         except FileExistsError:
             # Unknown, incomplete and foreign-host locks are deliberately retained.
             try:
                 stat = self.path.stat()
                 rows = self.path.read_text().splitlines()
-                if len(rows) >= 3 and rows[2] == socket.gethostname() and int(rows[0]) > 0:
-                    if not psutil.pid_exists(int(rows[0])) and self.path.stat().st_ino == stat.st_ino:
-                        self.path.unlink()
-                        return self._acquire()
+                if len(rows) < 3 or rows[2] != socket.gethostname() or int(rows[0]) <= 0:
+                    return False
+                if psutil.pid_exists(int(rows[0])) or self.path.stat().st_ino != stat.st_ino:
+                    return False
+                self.path.unlink()
             except (OSError, ValueError, UnicodeError):
-                pass
-            return False
+                return False
+            return self._acquire()
+        created = None
+        try:
+            with stream:
+                created = os.fstat(stream.fileno())
+                stream.write(f"{os.getpid()}\n{psutil.Process().name()}\n{socket.gethostname()}\n".encode())
+                stream.flush()
+                os.fsync(stream.fileno())
+        except BaseException:
+            # The guard is still held. A failure closing the stream is also a failed acquisition.
+            if created is not None:
+                with Directory(self.path.parent) as directory:
+                    remove_owned(directory, self.path.name, identity(created))
+            raise
+        self.identity = created.st_ino
+        return True
 
     def tryLock(self, milliseconds=0):
         if self.identity is not None:
@@ -66,7 +84,7 @@ class FileLock:
                 with self._guard():
                     if self._acquire():
                         return True
-            except OSError:
+            except _GuardBusy:
                 pass
             if time.monotonic() >= deadline:
                 return False

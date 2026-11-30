@@ -89,6 +89,10 @@ class LibraryWorkflow(Owner):
             return
         data = self.recording.data
         old_root = data.library.root
+        # The owner thread processes cancellation and commits the preference serially.
+        if self.worker.cancelled.is_set():
+            self.completed([], '迁移已取消，仍使用原录音库。新位置已有校验副本，可再次选择该位置继续。')
+            return
         try:
             committed = self.prefs.commit_value('library_directory', str(library.root))
             if not committed:

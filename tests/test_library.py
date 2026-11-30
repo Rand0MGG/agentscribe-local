@@ -435,3 +435,82 @@ def test_legacy_import_requires_indexable_metadata_and_allows_repair(tmp_path, p
         assert (damaged / '保留.wav').read_bytes() == b'fixture'
     assert library.import_legacy(source) == 0
     assert Library._read(original / 'session.json') == metadata
+
+
+@pytest.mark.p1
+@pytest.mark.parametrize('legacy', [False, True])
+def test_restore_tracks_parent_identity_after_rename_or_replacement(tmp_path, legacy):
+    import json
+    lib = Library(tmp_path)
+    folder = lib.folder('原文件夹', parent='inbox')
+    item = lib.create(folder['id'], {}, '独立录音')
+    payload = (lib.directory(item['id']) / 'session.json').read_bytes()
+    token = lib.trash(item)
+    if legacy:
+        receipt = tmp_path / lib.trash_name / token / 'restore.json'
+        data = json.loads(receipt.read_bytes())
+        data.pop('parent_id', None)
+        receipt.write_text(json.dumps(data), encoding='utf-8')
+    lib.rename(folder, '新名字')
+    lib.create('inbox', {}, '原文件夹')
+    restarted = Library(tmp_path)
+    restored = restarted.restore_deleted(token)
+    assert restored.parent == restarted.directory(folder['id'])
+    assert (restored / 'session.json').read_bytes() == payload
+    assert restarted.directory(item['id']) == restored
+
+
+@pytest.mark.p1
+def test_restore_waits_for_missing_parent_despite_same_named_folder(tmp_path):
+    lib = Library(tmp_path)
+    parent = lib.folder('课程', parent='inbox')
+    item = lib.create(parent['id'], {}, '课堂')
+    token = lib.trash(item)
+    folder_token = lib.trash(parent)
+    other = lib.folder('课程', parent='inbox')
+    with pytest.raises(ValueError, match='原文件夹'):
+        lib.restore_deleted(token)
+    assert {r['token'] for r in lib.deleted()} == {token, folder_token}
+    assert not (lib.directory(other['id']) / '课堂').exists()
+    lib.restore_deleted(folder_token)
+    assert lib.restore_deleted(token).parent == lib.directory(parent['id'])
+
+
+@pytest.mark.p1
+def test_legacy_moved_recording_with_conflicting_parent_stays_in_trash(tmp_path):
+    import json
+    lib = Library(tmp_path)
+    created_in = lib.folder('旧课程')
+    moved_to = lib.folder('正确课程')
+    item = lib.create(created_in['id'], {}, '移动过的录音')
+    lib.move(item, moved_to['id'])
+    token = lib.trash(item)
+    box = tmp_path / lib.trash_name / token
+    receipt = box / 'restore.json'
+    data = json.loads(receipt.read_bytes())
+    data.pop('parent_id')
+    receipt.write_text(json.dumps(data), encoding='utf-8')
+    before = (box / item['name'] / 'session.json').read_bytes()
+    with pytest.raises(ValueError, match='旧回执.*不一致'):
+        lib.restore_deleted(token)
+    assert (box / item['name'] / 'session.json').read_bytes() == before
+    assert lib.deleted()[0]['token'] == token
+
+
+@pytest.mark.p1
+def test_legacy_folder_without_parent_identity_returns_at_library_level(tmp_path):
+    import json
+    lib = Library(tmp_path)
+    parent = lib.folder('课程')
+    child = lib.folder('已删除文件夹', parent=parent['id'])
+    lesson = lib.create(child['id'], {}, '保留')
+    token = lib.trash(child)
+    receipt = tmp_path / lib.trash_name / token / 'restore.json'
+    legacy = json.loads(receipt.read_bytes())
+    legacy.pop('parent_id')
+    receipt.write_text(json.dumps(legacy), encoding='utf-8')
+    lib.rename(parent, '已移动课程')
+    other = lib.folder('课程')
+    restored = lib.restore_deleted(token)
+    assert restored.parent == lib.root and lib.directory(lesson['id']).parent == restored
+    assert not (lib.directory(other['id']) / child['name']).exists()

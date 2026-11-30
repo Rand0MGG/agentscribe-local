@@ -240,6 +240,7 @@ def _copy(source, target, target_handle, cancelled, progress):
         atomic_write(journal, json.dumps(record, ensure_ascii=False).encode('utf-8'), exclusive=True)
         record['journal_id'], record['journal_hash'] = file_digest(target_handle, journal.name)
         published.append((Path(journal.name), record['journal_id'], record['journal_hash'], False))
+        check()
         progress(100.)
         return library, VerifiedCopy(verified, record)
     except BaseException as error:

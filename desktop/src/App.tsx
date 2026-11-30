@@ -166,7 +166,7 @@ export function App() {
   useEffect(() => { if (!modelLoading) setLoadingHidden(false); setNotice(modelLoading && !loadingHidden ? { text: '正在加载模型', busy: true } : null, 'model-loading'); }, [modelLoading, loadingHidden, setNotice]);
   useEffect(() => { setNotice(data?.state.preparing && !preparationHidden && !(section === 'settings' && ['模型管理', '运行环境'].includes(settingsCategory)) ? { text: data.state.preparation_status + (data.state.progress ? ` · ${progressText(data.state.progress)}` : ''), busy: true } : null, 'preparation'); }, [data?.state.preparing, data?.state.preparation_status, data?.state.progress, preparationHidden, section, settingsCategory, setNotice]);
 
-  if (!data) return <div className="startup"><h1>AgentScribe</h1><p role={error ? 'alert' : 'status'}>{error || '正在打开本地工作区…'}</p>{error && <Button onClick={async () => { try { await request('library.recover'); } catch (error) { setError((error as Error).message); } }}>选择其他录音保存位置</Button>}</div>;
+  if (!data) return <div className="startup"><h1>AgentScribe</h1><p role={error ? 'alert' : 'status'}>{error || '正在打开本地工作区…'}</p>{error && <Button onClick={async () => { try { await request('library.recover'); } catch (error) { setError((error as Error).message); } }}>{error.includes('偏好文件') ? '选择原录音库并恢复设置' : '选择其他录音保存位置'}</Button>}</div>;
   const state = data.state, active = state.state !== 'IDLE';
   const canExport = !!state.item && !active && page.rows.some(row => row.final && row.asr_final !== false
     && row.boundary_final !== false && row.source.trim() && (!state.preview || state.preview.keep_ids.includes(row.id)));

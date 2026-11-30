@@ -67,8 +67,10 @@ class Library:
     legacy_trash_name = ".最近删除"
     trash_marker = '.agentscribe-trash.json'
 
-    def __init__(self, root):
+    def __init__(self, root, *, require_existing=False):
         self.root = Path(root).resolve()
+        if require_existing and not self.root.is_dir():
+            raise ValueError('请选择已有录音库的目录。')
         self.root.mkdir(parents=True, exist_ok=True)
         probe = self.root / (".write-check-" + uuid4().hex)
         probe.write_text("", encoding="utf-8")
@@ -77,6 +79,9 @@ class Library:
         self.refresh()
         if (self.root / "library.json").is_file():
             self.import_legacy(self.root)
+        elif (require_existing and not self.index['sessions'] and not self.deleted()
+              and not any((self.paths[row['id']] / self.folder_file).is_file() for row in self.index['folders'])):
+            raise ValueError('所选目录没有可识别的录音库，请选择原录音库的顶层目录。')
         self.ensure_default_folder()
 
     def ensure_default_folder(self):
@@ -323,11 +328,20 @@ class Library:
         if not trash.exists():
             trash.mkdir()
             self._write(trash / self.trash_marker, {'version': 1})
+        parent_id = None
+        if source.parent != self.root:
+            parent_id = next(folder['id'] for folder in self.index['folders']
+                             if self.paths[folder['id']] == source.parent)
+            marker = self._safe(source.parent / self.folder_file)
+            if not marker.exists():
+                atomic_write(marker, json.dumps({'id': parent_id}).encode(), exclusive=True)
+            elif self._read(marker)['id'] != parent_id:
+                raise ValueError('原文件夹已变化，请刷新后重试。')
         token = uuid4().hex
         box = self._safe(trash / token)
         box.mkdir()
         self._write(box / "restore.json", {"original": str(source.relative_to(self.root)),
-                    "name": source.name, "deleted": datetime.now().isoformat(), "id": item["id"]})
+                    "name": source.name, "deleted": datetime.now().isoformat(), "id": item["id"], "parent_id": parent_id})
         source.rename(self._safe(box / source.name))
         self.refresh()
         return token
@@ -381,8 +395,26 @@ class Library:
         if any(root == original or root in original.parents for root in
                (self.root / self.trash_name, self.root / self.legacy_trash_name)):
             raise ValueError("无效的恢复位置")
-        original.parent.mkdir(parents=True, exist_ok=True)
-        destination = self._destination(original.parent, original.name[:64].rstrip(" ."), unique=True)
+        self.refresh()
+        parent = original.parent
+        if parent != self.root:
+            folders = {folder['id']: self.paths[folder['id']] for folder in self.index['folders']}
+            if 'parent_id' in data:
+                parent = folders.get(data['parent_id'])
+                if parent is not None and not self._safe(parent / self.folder_file).is_file():
+                    parent = None
+            elif (source / 'session.json').is_file():
+                # Older recording receipts lack a parent ID. The saved recording may still identify it.
+                saved_id = self._read(self._safe(source / 'session.json'))['session'].get('folder')
+                if saved_id and parent in folders.values() and folders.get(saved_id) != parent:
+                    raise ValueError(f'旧回执的路径与录音记载的原文件夹不一致。条目保留在 {source}，请核对恢复位置。')
+                parent = folders.get(saved_id)
+            else:
+                # A legacy folder has no persisted parent ID. Recover it visibly at library level.
+                parent = self.root
+            if parent != self.root and parent not in folders.values():
+                raise ValueError('找不到原文件夹，请先恢复原文件夹，再恢复其中的条目。')
+        destination = self._destination(parent, original.name[:64].rstrip(" ."), unique=True)
         source.rename(destination)
         self.refresh()
         return destination
