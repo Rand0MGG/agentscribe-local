@@ -170,7 +170,17 @@ export function Captions({ seekRevision = 0, visible = true, page, state, positi
       }
     }}
     onWheel={event => { const area = container.current; if (area && ((event.deltaY < 0 && area.scrollTop > 0) || (event.deltaY > 0 && area.scrollTop + area.clientHeight < area.scrollHeight))) { humanScroll.current = true; stopFollowing(); } }}
-    onTouchMove={() => { humanScroll.current = true; stopFollowing(); }} onKeyDown={event => { if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(event.key)) { humanScroll.current = true; stopFollowing(); } }}
+    onTouchMove={() => { humanScroll.current = true; stopFollowing(); }}
+    onKeyDown={event => {
+      if (!['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(event.key)) return;
+      humanScroll.current = true;
+      if (event.target === event.currentTarget && !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey
+          && (event.key === 'Home' || event.key === 'End')) {
+        event.preventDefault();
+        event.currentTarget.scrollTop = event.key === 'Home' ? 0 : event.currentTarget.scrollHeight;
+      }
+      stopFollowing();
+    }}
     onScroll={() => {
       if (!following.current) remember();
       updateReturnIndicator();
