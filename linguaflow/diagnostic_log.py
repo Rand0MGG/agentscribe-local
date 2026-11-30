@@ -143,11 +143,14 @@ class SupportHandler(RotatingFileHandler):
             self.next_maintenance = time.monotonic() + 5.
 
     def doRollover(self):
+        # A peer may still be compressing a snapshot taken before our last
+        # seal. Give it time to release the lock before building more backlog.
+        wait_seconds = 1. if self.maintenance_due else 0.
         try:
             self._seal()
         finally:
             self.stream = self._open()
-        self.maintain_history()
+        self.maintain_history(wait_seconds=wait_seconds)
 
     def finish(self):
         try:

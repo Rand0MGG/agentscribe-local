@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -155,6 +156,38 @@ def test_utf8_rotation_and_failed_archive_keep_writing_without_losing_records(tm
     decoded = [line for p in tmp_path.glob('*.gz') for line in gzip.decompress(p.read_bytes()).decode().splitlines()]
     assert sorted(decoded) == sorted(records)
     assert len(decoded) == len(records)
+
+
+@pytest.mark.p2
+def test_next_rollover_drains_chunks_after_peer_releases_history_lock(tmp_path, monkeypatch):
+    path = raw_path(tmp_path, pid=os.getpid())
+    handler = diag.SupportHandler(path, max_bytes=1000, history_bytes=archive.HISTORY_BYTES)
+    lock = archive.exclusive_lock
+    busy = True
+
+    @contextmanager
+    def peer_lock(stream):
+        nonlocal busy
+        if busy:
+            busy = False
+            raise BlockingIOError('peer finishing archive maintenance')
+        with lock(stream):
+            yield
+
+    try:
+        handler.maintain_history()
+        monkeypatch.setattr(archive, 'exclusive_lock', peer_lock)
+        handler.stream.write('first\n')
+        handler.doRollover()
+        assert len(list(tmp_path.glob('*.pending'))) == 1
+        busy = True
+        handler.stream.write('second\n')
+        handler.doRollover()
+        assert not list(tmp_path.glob('*.pending'))
+        assert sorted(gzip.decompress(p.read_bytes()) for p in tmp_path.glob('*.gz')) == [
+            b'first\n', b'second\n']
+    finally:
+        handler.close()
 
 
 @pytest.mark.p2

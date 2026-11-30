@@ -4,6 +4,8 @@
 
 ## 2026-12-01 恢复、检索与迁移回归
 
+- [main 的 macOS / Python 3.13 检查](https://github.com/Rand0MGG/agentscribe-local/actions/runs/46493174353/job/142110921000) 在双进程慢 fsync 用例关闭时报告归档未完成。隔离锁竞争回归复现连续轮转遗留待压缩文件；修正后回归通过，原双进程慢盘场景在 Linux 上运行 8 次通过。
+
 - [macOS Electron 实测](https://github.com/Rand0MGG/agentscribe-local/actions/runs/46466503656/job/142047556515) 在 120 句已保存字幕上复现：滚动区获得焦点后按 End，15 秒后仍未到末尾。`chain-probe.cjs` 检查到达末尾后仍可拖动滚动条，`interaction-probe.cjs` 检查 650 句时末句可见并可按 Home 返回。
 
 - 在 `14f3999` 的程序基线上，8 个反例分别复现 R42 和 R46–R49。Windows / Python 3.12 隔离录音库修复后，13 个定向用例通过。覆盖父文件夹改名或被占用、旧回执、全角词与原文偏移、提交前后取消、配置备份失败及并发修订、锁落盘失败后的重试和替换归属。
