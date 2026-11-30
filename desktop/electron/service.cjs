@@ -66,7 +66,10 @@ class Service extends EventEmitter {
             this.child.stdin.end();
             return;
           }
-          this.ready = true;
+          if (!this.ready) {
+            this.ready = true;
+            for (const entry of this.pending.values()) entry.send();
+          }
         }
         this.emit('event', value);
       } else {
@@ -81,7 +84,8 @@ class Service extends EventEmitter {
   }
 
   request(method, params = {}) {
-    if (this.closed || !this.child.stdin.writable) return Promise.reject(new Error('本地后台未连接。'));
+    if (this.preferencesError) return Promise.reject(new Error(this.preferencesError));
+    if (this.closed || (this.ready && !this.child.stdin.writable)) return Promise.reject(new Error('本地后台未连接。'));
     if (this.pending.size >= 64) return Promise.reject(new Error('操作过多，请等待当前请求完成。'));
     const id = ++this.sequence;
     const line = JSON.stringify({ version: VERSION, id, method, params }) + '\n';
@@ -91,8 +95,10 @@ class Service extends EventEmitter {
         this.pending.delete(id);
         reject(new Error('后台响应超时，操作可能仍在完成。请查看当前状态，避免重复提交。'));
       }, 60000);
-      this.pending.set(id, { resolve, reject, timer });
-      this.child.stdin.write(line, 'utf8', error => { if (error) this.fail(error); });
+      const send = () => this.child.stdin.write(line, 'utf8', error => { if (error) this.fail(error); });
+      this.pending.set(id, { resolve, reject, timer, send });
+      // Before the handshake, stdout can still deliver a startup diagnosis as stdin closes.
+      if (this.ready) send();
     });
   }
 

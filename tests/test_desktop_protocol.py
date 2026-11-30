@@ -115,7 +115,13 @@ const [python, prefs, library] = process.argv.slice(1);
   const faults = [];
   broken.on('fault', message => faults.push(message));
   const exited = once(broken, 'exit');
-  await exited;
+  const recoveryMessage = error => error.message.includes(prefs) && error.message.includes('原录音库');
+  const early = assert.rejects(broken.request('bootstrap'), recoveryMessage);
+  const duringExit = new Promise((resolve, reject) => broken.once('fault', () => {
+    assert.rejects(broken.request('bootstrap'), recoveryMessage).then(resolve, reject);
+  }));
+  await Promise.all([early, duringExit, exited]);
+  await assert.rejects(broken.request('bootstrap'), recoveryMessage);
   assert.ok(faults.some(message => message.includes(prefs) && message.includes('原录音库')));
   const bytes = fs.readFileSync(prefs);
   const empty = require('node:path').join(require('node:path').dirname(prefs), 'empty');

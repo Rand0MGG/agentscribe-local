@@ -277,7 +277,7 @@ ipcMain.handle('desktop:request', async (event, request) => {
     window.webContents.reload();
     return;
   }
-  if (!service || service.closed) throw new Error(fault || '本地后台未连接，请重新打开应用。');
+  if (!service || service.closed) throw new Error(service?.preferencesError || fault || '本地后台未连接，请重新打开应用。');
   if (method === 'path.reveal' || method === 'path.diagnostics') {
     const destination = await service.request(method === 'path.reveal' ? 'path.recording' : 'path.diagnostics',
       method === 'path.reveal' && params.identifier !== undefined ? { identifier: params.identifier } : {});
