@@ -1,8 +1,13 @@
 // Generated from linguaflow/desktop_contract.json. Run node scripts/protocol-types.cjs.
-import type { Bootstrap, Settings, State, Library, Item, Page, Caption, DeletedItem, CaptionLocation, OverlayOptions, Material } from './types';
+import type { Bootstrap, Settings, State, Library, Item, Page, Caption, DeletedItem, CaptionLocation, OverlayOptions, Material, APIConnectionsView } from './types';
 export type RequestParams = {
   'bootstrap': Record<string, never>;
   'settings.set': { values: Settings };
+  'api.list': Record<string, never>;
+  'api.save': { name: string; provider: 'openai' | 'deepseek'; base_url?: string; api_key?: string; id?: string };
+  'api.remove': { id: string };
+  'api.refresh': { id: string };
+  'api.select': { connection_id: string; model: string };
   'library.refresh': Record<string, never>;
   'recording.open': { identifier: string };
   'recording.new': { folder_id?: string | null; name?: string | null };
@@ -67,6 +72,11 @@ export type RequestParams = {
 export type RequestResults = {
   'bootstrap': Bootstrap;
   'settings.set': Settings;
+  'api.list': APIConnectionsView;
+  'api.save': APIConnectionsView & { saved_id: string };
+  'api.remove': APIConnectionsView;
+  'api.refresh': APIConnectionsView;
+  'api.select': APIConnectionsView;
   'library.refresh': { index: Library; warnings: string[] };
   'recording.open': State;
   'recording.new': State;

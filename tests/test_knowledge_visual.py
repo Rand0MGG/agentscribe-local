@@ -90,6 +90,55 @@ def setup_course(tmp_path, count=3):
     return library, item, document
 
 
+@pytest.mark.p1
+def test_completed_pages_keep_their_original_model_across_route_changes(monkeypatch, tmp_path):
+    from dataclasses import asdict
+
+    from linguaflow.api_connections import DEFAULT_URLS, LEGACY_ROUTE, ModelRoute
+    from linguaflow.knowledge import worker as module
+    from linguaflow.knowledge.api import recipient
+    from linguaflow.knowledge.readings import READING_VERSION, reading_path, validate_reading
+    from linguaflow.knowledge.schemas import fingerprint
+
+    library, item, document = setup_course(tmp_path, 2)
+    path, course = course_for_folder(library, item['folder'])
+    blocks = read_blocks(library, path, course)
+    pages = fake_pages(library, path, document, 2)
+    first, second = blocks
+    image_hash = pages['images'][0]['sha256']
+    old_result = reading(first)
+    legacy = {'id': first.id, 'result': old_result, 'hash': fingerprint(old_result),
+              'key': fingerprint([READING_VERSION, RENDER_VERSION, 'deepseek-flash', asdict(first), image_hash])}
+    write_json(library.root, reading_path(library, path, document['id'], 1), legacy)
+    route = ModelRoute('account', 'OpenAI', 'openai', DEFAULT_URLS['openai'], 'gpt-4o')
+    calls = []
+    async def render(*args):
+        return pages
+    async def read(block, image):
+        calls.append(block.page)
+        return reading(block)
+    monkeypatch.setattr(module, 'render_material', render)
+
+    async def scenario():
+        nonlocal route
+        worker = KnowledgeWorker(lambda value: None, connections=SimpleNamespace(current=lambda: route))
+        await worker.command(dict(operation='open', root=str(library.root), identifier=item['id'],
+                                  folder_id=item['folder'], epoch='page-models'))
+        for selected in (route, LEGACY_ROUTE):
+            route = selected
+            await worker.command(dict(operation='permission', materials=True, notes=False, model_target=recipient(route)))
+            await worker.extract_batches(SimpleNamespace(read_page=read), worker.course_version(), route)
+        rows = load_readings(library, path, document['id'])
+        assert calls == [2] and rows[first.id] == legacy
+        assert rows[second.id]['source_model'] == {
+            'provider': 'openai', 'connection_id': 'account', 'base_url': DEFAULT_URLS['openai'], 'model': 'gpt-4o'}
+        rows[second.id]['source_model']['model'] = 'wrong-model'
+        with pytest.raises(ValueError, match='版本不一致'):
+            validate_reading(second, rows[second.id], pages['images'][1]['sha256'])
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.p2
 @pytest.mark.parametrize('action', ['complete', 'cancel', 'revoke', 'source_change'])
 def test_all_pages_resume_and_no_false_completion(monkeypatch, tmp_path, action):
@@ -116,7 +165,7 @@ def test_all_pages_resume_and_no_false_completion(monkeypatch, tmp_path, action)
                 return reading(block)
             async def close(self):
                 closed.append(True)
-        monkeypatch.setattr(module, 'DeepSeekService', Service)
+        monkeypatch.setattr(module, 'CourseModelService', Service)
         worker = KnowledgeWorker(events.append)
         await worker.command({'operation': 'open', 'root': str(library.root), 'identifier': item['id'],
                               'folder_id': item['folder'], 'epoch': 'visual'})
@@ -274,9 +323,10 @@ def test_real_sdk_image_payload_budget_and_consent(monkeypatch, tmp_path, trunca
         def __init__(self, **kwargs):
             super().__init__(transport=httpx.MockTransport(respond), **kwargs)
     monkeypatch.setattr(httpx, 'AsyncClient', OfflineClient)
-    monkeypatch.setattr(api, 'read_credential', lambda: 'test-placeholder-key')
+    from dataclasses import replace
+    route = replace(api.LEGACY_ROUTE, api_key='test-placeholder-key')
     async def scenario():
-        service = api.DeepSeekService(page_count=14, before_image_request=lambda: checks.append('image-consent'))
+        service = api.CourseModelService(route, page_count=14, before_image_request=lambda: checks.append('image-consent'))
         try:
             if truncated:
                 with pytest.raises(ValueError, match='未保存不完整结果'):
@@ -343,14 +393,14 @@ def test_long_visual_reading_is_retrieved_with_full_image_without_rewriting_evid
 
 
 @pytest.mark.p2
-def test_harness_can_recheck_original_page_as_user_image(tmp_path):
-    pytest.importorskip('deepagents')
+def test_harness_can_recheck_original_page_as_user_image(tmp_path, dsh_runtime):
+    pytest.importorskip('langchain_deepseek')
     from langchain_core.messages import AIMessage, HumanMessage
     from pydantic import Field
     from test_knowledge_api import ScriptedModel
 
-    from linguaflow.knowledge.api import DeepSeekService
-    from linguaflow.knowledge.harness import run_agent
+    from linguaflow.knowledge.api import CourseModelService
+    from linguaflow.knowledge.dsh_chat import run_course_agent
     from linguaflow.knowledge.schemas import NoteJob
     path = tmp_path / 'page.png'
     path.write_bytes(png())
@@ -362,14 +412,13 @@ def test_harness_can_recheck_original_page_as_user_image(tmp_path):
     model = InspectModel(responses=[
         AIMessage(content='', tool_calls=[{'name': 'read_material_page', 'id': 'look',
             'args': {'identifier': 'block:doc:1:visual'}}]),
-        AIMessage(content='', tool_calls=[{'name': 'CourseAnswer', 'id': 'answer', 'args': {
-            'answer': 'A triangle.', 'refs': [{'id': 'block:doc:1:visual', 'quote': 'triangle'}]}}])])
+        AIMessage(content=json.dumps({'answer': 'A triangle.', 'refs': [{'id': 'block:doc:1:visual', 'quote': 'triangle'}]}))])
     checks = []
-    service = DeepSeekService(model=model, images_enabled=True, before_image_request=lambda: checks.append(True))
+    service = CourseModelService(model=model, images_enabled=True, before_image_request=lambda: checks.append(True))
     job = NoteJob('job', 'epoch', 0, {'block:doc:1:visual': {'text': 'A triangle.', 'kind': 'block', 'page': 1,
         'evidence_type': 'visual', 'image_path': str(path), 'image_hash': hashlib.sha256(path.read_bytes()).hexdigest(),
-        'source_version': 1}}, ('课堂讲述',), question='Describe this page')
-    result = asyncio.run(run_agent(service, job, answer=True))
+        'source_version': 1}}, ('课堂讲述',), question='Describe this page', mode='question')
+    result = asyncio.run(run_course_agent(service, job))
     assert result['answer'] == 'A triangle.' and checks == [True]
     requests = service.model.seen_messages
     images = [message for message in requests[1] if isinstance(message, HumanMessage)
@@ -381,12 +430,13 @@ def test_harness_can_recheck_original_page_as_user_image(tmp_path):
 
 @pytest.mark.p0
 @pytest.mark.parametrize('revoke', [False, True])
-def test_actual_sdk_harness_page_tool_and_revoked_image_consent(monkeypatch, tmp_path, revoke):
-    pytest.importorskip('deepagents')
+@pytest.mark.parametrize(('provider', 'model_id'), [('openai', 'gpt-4o'), ('deepseek', 'deepseek-flash')])
+def test_actual_sdk_harness_page_tool_and_revoked_image_consent(monkeypatch, tmp_path, revoke, provider, model_id, dsh_runtime):
+    pytest.importorskip('langchain_deepseek')
     import httpx
 
     import linguaflow.knowledge.api as api
-    from linguaflow.knowledge.harness import run_agent
+    from linguaflow.knowledge.dsh_chat import run_course_agent
     from linguaflow.knowledge.schemas import NoteJob
     path = tmp_path / 'page.png'
     path.write_bytes(png())
@@ -394,35 +444,42 @@ def test_actual_sdk_harness_page_tool_and_revoked_image_consent(monkeypatch, tmp
     original_client = httpx.AsyncClient
     def respond(request):
         body = json.loads(request.content)
+        assert body['model'] == model_id
+        assert not {'ls', 'read_file', 'execute', 'task'} & {tool['function']['name'] for tool in body['tools']}
         captured.append(body)
-        name = 'read_material_page' if len(captured) == 1 else 'CourseAnswer'
-        args = ({'identifier': 'block:doc:1:visual'} if len(captured) == 1 else
-                {'answer': 'Triangle.', 'refs': [{'id': 'block:doc:1:visual', 'quote': 'triangle'}]})
+        if len(captured) == 1:
+            reason = 'tool_calls'
+            message = {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'look', 'type': 'function',
+                       'function': {'name': 'read_material_page', 'arguments': '{"identifier":"block:doc:1:visual"}'}}]}
+        else:
+            reason = 'stop'
+            message = {'role': 'assistant', 'content': json.dumps({'answer': 'Triangle.',
+                       'refs': [{'id': 'block:doc:1:visual', 'quote': 'triangle'}]})}
         return httpx.Response(200, json={'id': 'offline', 'object': 'chat.completion', 'created': 0,
-            'model': 'deepseek-flash', 'choices': [{'index': 0, 'finish_reason': 'tool_calls', 'message': {
-                'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'tool-' + str(len(captured)),
-                'type': 'function', 'function': {'name': name, 'arguments': json.dumps(args)}}]}}],
+            'model': model_id, 'choices': [{'index': 0, 'finish_reason': reason, 'message': message}],
             'usage': {'prompt_tokens': 100, 'completion_tokens': 20, 'total_tokens': 120}})
     class OfflineClient(original_client):
         def __init__(self, **kwargs):
             super().__init__(transport=httpx.MockTransport(respond), **kwargs)
     monkeypatch.setattr(httpx, 'AsyncClient', OfflineClient)
-    monkeypatch.setattr(api, 'read_credential', lambda: 'test-placeholder-key')
+    from dataclasses import replace
+    route = replace(api.LEGACY_ROUTE, provider=provider, base_url=api.DEFAULT_URLS[provider],
+                    model=model_id, api_key='test-placeholder-key')
     def image_consent():
         if revoke:
             raise ValueError('课件上传许可已关闭。')
     job = NoteJob('job', 'epoch', 0, {'block:doc:1:visual': {'text': 'A triangle.', 'kind': 'block', 'page': 1,
         'evidence_type': 'visual', 'image_path': str(path), 'image_hash': hashlib.sha256(path.read_bytes()).hexdigest(),
-        'source_version': 1}}, ('课堂讲述',), question='Describe this page')
+        'source_version': 1}}, ('课堂讲述',), question='Describe this page', mode='question')
     async def scenario():
-        service = api.DeepSeekService(images_enabled=True, before_image_request=image_consent)
+        service = api.CourseModelService(route, images_enabled=True, before_image_request=image_consent)
         try:
             if revoke:
                 with pytest.raises(ValueError, match='上传许可已关闭'):
-                    await run_agent(service, job, answer=True)
+                    await run_course_agent(service, job)
                 assert len(captured) == 1 and service.budget.calls == 1
             else:
-                assert (await run_agent(service, job, answer=True))['answer'] == 'Triangle.'
+                assert (await run_course_agent(service, job))['answer'] == 'Triangle.'
                 assert service.budget.calls == 2
                 image_messages = [message for message in captured[1]['messages'] if isinstance(message['content'], list)
                                   and any(part['type'] == 'image_url' for part in message['content'])]

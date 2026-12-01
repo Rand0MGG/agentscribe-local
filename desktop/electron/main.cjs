@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, shell, session, Menu, screen, clipboard } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, session, Menu, screen, clipboard, nativeImage } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const { pathToFileURL } = require('node:url');
@@ -7,6 +7,7 @@ const { Service } = require('./service.cjs');
 const { isSplitLayout } = require('./window-layout.cjs');
 const { PlatformHelpers } = require('./platform-helpers.cjs');
 const { watchLauncher } = require('./launcher-lifetime.cjs');
+const { readPreview, savePreview, previewKey } = require('./material-preview.cjs');
 const platformHelpers = new PlatformHelpers();
 
 let restartService, audioHost;
@@ -20,19 +21,85 @@ app.setName('AgentScribe');
 const edited = new Set();
 let closePrompt = false, switching = false, bootstrapped = false;
 let platformHints = { doubleClickInterval: 500, dragDistance: 10 };
-let material, materialTimer, materialRefresh, materialBusy = false, materialAgain = false;
+let startupBackdrop, startupDisplay, savedGeometry;
+const materials = new Map();
+let startupPreview, materialTimer, materialRefresh, materialBusy = false, materialAgain = false;
 let quitTask, quitReady = false;
 const desktopPython = () => process.env.AGENTSCRIBE_DESKTOP_PYTHON || path.join(root, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
 const titlebarOverlay = () => ({ color: '#00000000',
-  symbolColor: preferences?.appearance === 'dark' ? '#ededf0' : '#29292d', height: 36 });
+  symbolColor: currentAppearance() === 'dark' ? '#ededf0' : '#29292d', height: 36 });
 function updateWindowControls() {
-  if (process.platform === 'win32' && window && !window.isDestroyed()) window.setTitleBarOverlay(titlebarOverlay());
+  if (process.platform !== 'win32') return;
+  for (const target of [window, knowledge]) {
+    if (target && !target.isDestroyed()) target.setTitleBarOverlay(titlebarOverlay());
+  }
 }
-function materialPosition() {
-  if (!window || window.isDestroyed() || !material) return null;
-  const bounds = window.getContentBounds(), display = screen.getDisplayMatching(bounds);
+function currentAppearance() {
+  return preferences?.appearance || startupBackdrop?.appearance || 'light';
+}
+function displayKey(display, appearance) {
+  return `${display.id}:${display.bounds.width}:${display.bounds.height}:${appearance}`;
+}
+
+// Only the coarse, tinted pixels leave the main process. The full wallpaper
+// renderer refines the same background without holding up the workspace.
+async function prepareStartupMaterial() {
+  const source = startupBackdrop;
+  if (!source?.path || !startupDisplay) return;
+  const display = startupDisplay, { width, height } = display.bounds;
+  const key = displayKey(display, source.appearance);
+  try {
+    const cache = path.join(app.getPath('userData'), 'wallpaper-preview.bin');
+    const stamp = await fs.promises.stat(source.path);
+    const fingerprint = previewKey(source, width, height, stamp);
+    const cached = await readPreview(cache, fingerprint);
+    const publishPreview = image => {
+      if (quitting || !window || window.isDestroyed() || materials.has(key) ||
+          displayKey(screen.getDisplayMatching(window.getContentBounds()), currentAppearance()) !== key) return;
+      materials.set(key, { appearance: source.appearance, image });
+      publishMaterial(key);
+    };
+    if (cached && !nativeImage.createFromDataURL(cached).isEmpty()) { publishPreview(cached); return; }
+    const sample = await nativeImage.createThumbnailFromPath(source.path, { width: 96, height: 96 });
+    if (sample.isEmpty() || quitting) return;
+    const size = sample.getSize(), ratio = Math.min(size.width / width, size.height / height);
+    const w = Math.max(1, Math.round(width * ratio)), h = Math.max(1, Math.round(height * ratio));
+    const cropped = sample.crop({ x: Math.floor((size.width-w)/2), y: Math.floor((size.height-h)/2), width:w, height:h });
+    const grid = { width: Math.max(1, Math.ceil(width/source.blur)), height: Math.max(1, Math.ceil(height/source.blur)) };
+    const pixels = cropped.resize({ ...grid, quality:'best' }).toBitmap();
+    const base = Buffer.from(source.base.slice(1), 'hex').reverse(); // NativeImage bitmaps are BGRA.
+    for (let i = 0; i < pixels.length; i += 4) {
+      for (let c = 0; c < 3; c++) pixels[i+c] = Math.round(base[c] + (pixels[i+c]-base[c])*source.tint);
+      pixels[i+3] = 255;
+    }
+    const png = nativeImage.createFromBitmap(pixels, grid).toPNG();
+    publishPreview('data:image/png;base64,' + png.toString('base64'));
+    await savePreview(cache, fingerprint, png);
+  } catch (error) { if (!quitting) console.warn('壁纸预览不可用：', error.message); }
+}
+function materialPosition(target) {
+  const bounds = target.getContentBounds(), display = screen.getDisplayMatching(bounds);
+  const material = materials.get(displayKey(display, currentAppearance()));
+  if (!material) return null;
   return { image: material.image, appearance: material.appearance, width: display.bounds.width, height: display.bounds.height,
     x: display.bounds.x - bounds.x, y: display.bounds.y - bounds.y };
+}
+function sendMaterial(target) {
+  const data = materialPosition(target);
+  target.webContents.send('desktop:event', { event: 'material', data });
+  return data;
+}
+function publishMaterial(key) {
+  for (const target of [window, knowledge]) {
+    if (target && !target.isDestroyed() && displayKey(screen.getDisplayMatching(target.getContentBounds()), currentAppearance()) === key) sendMaterial(target);
+  }
+}
+function trackMaterial(target) {
+  const reposition = () => {
+    if (!sendMaterial(target)) requestMaterial();
+  };
+  target.on('move', reposition);
+  target.on('resize', reposition);
 }
 function requestMaterial() {
   clearTimeout(materialTimer);
@@ -64,31 +131,38 @@ async function renderMaterial() {
   if (!window || window.isDestroyed() || quitting || state?.closing) return;
   if (materialBusy) { materialAgain = true; return; }
   materialBusy = true;
-  const bounds = window.getContentBounds(), display = screen.getDisplayMatching(bounds);
-  const appearance = preferences?.appearance === 'dark' ? 'dark' : 'light';
-  const key = `${display.id}:${display.bounds.width}:${display.bounds.height}:${appearance}`;
+  const appearance = currentAppearance();
+  const displays = new Map();
+  for (const target of [window, knowledge]) {
+    if (!target || target.isDestroyed()) continue;
+    const display = screen.getDisplayMatching(target.getContentBounds());
+    displays.set(displayKey(display, appearance), display);
+  }
+  for (const key of materials.keys()) if (!displays.has(key)) materials.delete(key);
   try {
-    const args = ['-m', 'linguaflow.desktop_platform', '--material', '--size', String(display.bounds.width), String(display.bounds.height),
-      '--position', String(bounds.x), String(bounds.y), '--appearance', appearance];
-    if (material?.key === key) args.push('--signature', JSON.stringify(material.signature));
-    const result = await platformHelpers.run(desktopPython(), args, { cwd: root, env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
-      windowsHide: true, timeout: 15000, maxBuffer: 16 * 1024 * 1024 });
-    const value = JSON.parse(result.stdout);
-    if (quitting || window.isDestroyed()) return;
-    // Moving within the same display only changes the sampling offset. Keep a
-    // useful completed image even if another position refresh was requested.
-    const currentDisplay = screen.getDisplayMatching(window.getContentBounds());
-    const currentAppearance = preferences?.appearance === 'dark' ? 'dark' : 'light';
-    if (key === `${currentDisplay.id}:${currentDisplay.bounds.width}:${currentDisplay.bounds.height}:${currentAppearance}`) {
-      material = { key, appearance, signature: value.signature, image: value.unchanged ? material.image : value.image };
-      publish({ event: 'material', data: materialPosition() });
+    for (const [key, display] of displays) {
+      if (quitting || state?.closing || currentAppearance() !== appearance) break;
+      const bounds = display.bounds, material = materials.get(key);
+      const args = ['-m', 'linguaflow.desktop_platform', '--material', '--size', String(bounds.width), String(bounds.height),
+        '--position', String(bounds.x + Math.floor(bounds.width / 2)), String(bounds.y + Math.floor(bounds.height / 2)), '--appearance', appearance];
+      if (material?.signature) args.push('--signature', JSON.stringify(material.signature));
+      const result = await platformHelpers.run(desktopPython(), args, { cwd: root, env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+        windowsHide: true, timeout: 15000, maxBuffer: 16 * 1024 * 1024 });
+      const value = JSON.parse(result.stdout);
+      if (quitting || window.isDestroyed()) return;
+      if (!value.unchanged && currentAppearance() === appearance) {
+        materials.set(key, { appearance, signature: value.signature, image: value.image });
+        publishMaterial(key);
+      }
     }
   } catch (error) { if (!quitting && !state?.closing && !window?.isDestroyed()) console.error('窗口材质生成失败：', error.message); }
   finally { materialBusy = false; if (materialAgain) { materialAgain = false; requestMaterial(); } }
 }
 
 function publish(value) {
-  for (const target of [window, overlay, knowledge]) {
+  const courseEvent = value.event === 'api-connections' || value.event === 'knowledge';
+  const targets = courseEvent ? [window, knowledge] : [window, overlay, knowledge];
+  for (const target of targets) {
     if (target && !target.isDestroyed()) target.webContents.send('desktop:event', value);
   }
 }
@@ -108,8 +182,11 @@ async function openKnowledge() {
   await service.request('knowledge.open');
   if (knowledge && !knowledge.isDestroyed()) { knowledge.show(); knowledge.focus(); return; }
   knowledge = secureWindow({ useContentSize: true, width: 860, height: 680, minWidth: 640, minHeight: 540,
-    title: '课程资料与笔记 · Beta', backgroundColor: preferences?.appearance === 'dark' ? '#191919' : '#ffffff',
+    ...(process.platform === 'win32' ? { titleBarStyle:'hidden', titleBarOverlay:titlebarOverlay(), autoHideMenuBar:true } : {}),
+    title: '课程助手 · Beta', backgroundColor: preferences?.appearance === 'dark' ? '#191919' : '#ffffff',
   });
+  trackMaterial(knowledge);
+  if (!materialPosition(knowledge)) requestMaterial();
   knowledge.on('close', event => {
     if (!quitting) {
       event.preventDefault();
@@ -123,7 +200,7 @@ async function openKnowledge() {
 function secureWindow(options, inactive = false) {
   const target = new BrowserWindow({ ...options, show: false, webPreferences: {
     preload: path.join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true,
-    sandbox: true, webSecurity: true, spellcheck: false,
+    sandbox: true, webSecurity: true, spellcheck: false, additionalArguments: [`--agentscribe-appearance=${currentAppearance()}`],
   } });
   target.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   target.webContents.on('will-navigate', event => event.preventDefault());
@@ -134,25 +211,25 @@ function secureWindow(options, inactive = false) {
 
 function createWindow() {
   window = secureWindow({ width: 1280, height: 840, minWidth: 640, minHeight: 480,
-    title: 'AgentScribe · 本地同声字幕', backgroundColor: '#f7f5f5',
+    title: 'AgentScribe · 本地同声字幕', backgroundColor: startupBackdrop?.base || '#f7f5f5',
     titleBarStyle: 'hidden', ...(process.platform === 'win32' ? { titleBarOverlay: titlebarOverlay() } : {}),
     ...(process.platform === 'darwin' ? { trafficLightPosition: { x: 16, y: 13 } } : {}),
   });
-  window.loadFile(page, process.argv.includes('--components') ? { hash: 'components' } : {});
-  window.on('move', () => { publish({ event: 'material', data: materialPosition() }); publish({ event: 'window-layout', data: windowLayout() }); requestMaterial(); });
-  window.on('resize', () => { publish({ event: 'material', data: materialPosition() }); publish({ event: 'window-layout', data: windowLayout() }); });
+  trackMaterial(window);
+  const sendLayout = () => publish({ event: 'window-layout', data: windowLayout() });
+  window.on('move', sendLayout);
+  window.on('resize', sendLayout);
   window.once('closed', () => { cancelMaterial(); clearInterval(materialRefresh); });
   materialRefresh = setInterval(requestMaterial, 30000);
-  requestMaterial();
-  if (process.env.AGENTSCRIBE_FRONTEND_CONTEXT) {
-    const saved = JSON.parse(fs.readFileSync(process.env.AGENTSCRIBE_FRONTEND_CONTEXT, 'utf8'));
-    if (saved.geometry) {
-      const area = screen.getDisplayMatching(saved.geometry).workArea;
-      const width = Math.min(area.width, Math.max(640, saved.geometry.width));
-      const height = Math.min(area.height, Math.max(480, saved.geometry.height));
-      window.setBounds({ width, height, x: Math.max(area.x, Math.min(area.x + area.width - width, saved.geometry.x)), y: Math.max(area.y, Math.min(area.y + area.height - height, saved.geometry.y)) });
-    }
+  if (savedGeometry) {
+    const area = screen.getDisplayMatching(savedGeometry).workArea;
+    const width = Math.min(area.width, Math.max(640, savedGeometry.width));
+    const height = Math.min(area.height, Math.max(480, savedGeometry.height));
+    window.setBounds({ width, height, x: Math.max(area.x, Math.min(area.x + area.width - width, savedGeometry.x)), y: Math.max(area.y, Math.min(area.y + area.height - height, savedGeometry.y)) });
   }
+  startupPreview = prepareStartupMaterial();
+  void renderMaterial();
+  window.loadFile(page, process.argv.includes('--components') ? { hash: 'components' } : {});
   window.on('close', async event => {
     if (!quitting && service && !service.closed) {
       event.preventDefault();
@@ -231,7 +308,8 @@ ipcMain.handle('desktop:request', async (event, request) => {
     throw new Error('悬浮字幕不能执行后台操作。');
   }
   if (target === knowledge) {
-    const allowed = new Set(['bootstrap', 'knowledge.open', 'knowledge.command', 'knowledge.image', 'knowledge.dismiss', 'knowledge.locate', 'window.edited']);
+    const allowed = new Set(['bootstrap', 'knowledge.open', 'knowledge.command', 'knowledge.image', 'knowledge.dismiss',
+      'knowledge.locate', 'material.get', 'window.edited', 'api.list', 'api.save', 'api.remove', 'api.refresh', 'api.select']);
     if (!allowed.has(method) || (method === 'window.edited' && params.owner !== 'knowledge')) throw new Error('课程窗口不能执行此操作。');
     if (method === 'knowledge.dismiss') {
       if (edited.has('knowledge')) throw new Error('请先保存或明确放弃未保存的修改。');
@@ -243,7 +321,10 @@ ipcMain.handle('desktop:request', async (event, request) => {
       window.show(); window.focus(); return;
     }
   }
-  if (method === 'material.get') return materialPosition();
+  if (method === 'material.get') {
+    if (!materialPosition(target)) await startupPreview;
+    return target.isDestroyed() ? null : materialPosition(target);
+  }
   if (method === 'window.layout') return windowLayout();
   if (method === 'window.minimize') { window.minimize(); return; }
   if (method === 'window.edited') {
@@ -318,9 +399,10 @@ ipcMain.handle('desktop:request', async (event, request) => {
   const result = await service.request(method, method === 'frontend.ready' ? { owner_pid: process.pid } : params);
   if (method === 'frontend.ready') bootstrapped = true;
   if (method === 'bootstrap') {
+    const oldAppearance = currentAppearance();
     preferences = result.settings;
     updateWindowControls();
-    requestMaterial();
+    if (oldAppearance !== currentAppearance()) requestMaterial();
     state = result.state;
     overlayRows = result.captions.rows.slice(-2);
     return { ...result, fault, interaction: platformHints };
@@ -339,10 +421,14 @@ else {
     session.defaultSession.on('will-download', event => event.preventDefault());
     const python = desktopPython();
     try {
-      const result = await platformHelpers.run(python, ['-m', 'linguaflow.desktop_platform'], {
+      if (process.env.AGENTSCRIBE_FRONTEND_CONTEXT) savedGeometry = JSON.parse(fs.readFileSync(process.env.AGENTSCRIBE_FRONTEND_CONTEXT, 'utf8')).geometry;
+      startupDisplay = savedGeometry ? screen.getDisplayMatching(savedGeometry) : screen.getPrimaryDisplay();
+      const { x, y, width, height } = startupDisplay.bounds;
+      const result = await platformHelpers.run(python, ['-m', 'linguaflow.desktop_platform', '--position',
+        String(x + Math.floor(width/2)), String(y + Math.floor(height/2))], {
         cwd: root, env: { ...process.env, PYTHONIOENCODING: 'utf-8' }, timeout: 15000, windowsHide: true,
       });
-      platformHints = JSON.parse(result.stdout);
+      ({ backdrop: startupBackdrop, ...platformHints } = JSON.parse(result.stdout));
     } catch (error) { console.error('无法读取系统交互阈值：', error.message); }
     if (quitting) return;
     const args = [];

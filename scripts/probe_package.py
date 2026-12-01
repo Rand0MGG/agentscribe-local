@@ -20,12 +20,12 @@ FLAGS = '--disable-gpu --disable-audio-input --disable-audio-output --use-fake-d
 def probe(app_path, work, *, install_documents=False):
     import ssl
 
-    import deepagents
     import keyring
     import numpy
     import pypdf
     import scipy
     from langchain_deepseek import ChatDeepSeek
+    from langchain_openai import ChatOpenAI
 
     import linguaflow
     from linguaflow import runtime_paths
@@ -135,7 +135,7 @@ def probe(app_path, work, *, install_documents=False):
         assert list(office_output.glob('*.png'))
     summary = dict(version=version, python=sys.version, qt_free=True,
                    numpy=numpy.__version__, scipy=scipy.__version__, pypdf=pypdf.__version__,
-                   sdk_modules=[deepagents.__name__, keyring.__name__, ChatDeepSeek.__name__],
+                   sdk_modules=[keyring.__name__, ChatDeepSeek.__name__, ChatOpenAI.__name__],
                    node=node_version, npm=npm_version, resource_root=str(resources),
                    interpreter=str(python), native_launcher=True, audio_access_attempted=False,
                    window=False, backend=True, web_render=True, venv=True, pip_check=True, update_selection=True,

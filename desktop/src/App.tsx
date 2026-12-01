@@ -9,7 +9,7 @@ import { Captions } from './Captions';
 import { SettingsPage, progressText, prepareRecommended } from './Settings';
 import { Playback } from './Playback';
 import { LevelMeter, RecordingIsland } from './RecordingIsland';
-import { useMaterial, usePageTransition } from './motion';
+import { usePageTransition } from './motion';
 import { useNotifications } from './notifications';
 import { bridge, clock, request, type Bootstrap, type Item, type Page, type Settings, type State, type Method, type RequestArgs, type DeletedItem } from './types';
 
@@ -23,7 +23,8 @@ const stateLabels: Record<string, string> = { IDLE: '开始聆听', STARTING: '�
 export function App() {
   const [data, setData] = useState<Bootstrap | null>(null), [error, setError] = useState('');
   const [page, setPage] = useState<Page>(emptyPage), [section, setSection] = useState('recording');
-  const material = useMaterial(String(data?.settings.appearance || 'light')), pageTransition = usePageTransition(section, true);
+  const appearance = String(data?.settings.appearance || bridge?.initialAppearance || 'light');
+  const pageTransition = usePageTransition(section, true);
   const { notice, post: setNotice, dismiss } = useNotifications();
   const [editor, setEditor] = useState<Editor | null>(null), [confirmation, setConfirmation] = useState<Confirmation | null>(null);
   const [busy, setBusy] = useState(false), [seconds, setSeconds] = useState(0), [level, setLevel] = useState(0);
@@ -153,9 +154,9 @@ export function App() {
   }, []);
   useEffect(() => { if (data) request('frontend.ready').catch(e => setNotice({ text: e.message, error: true })); }, [!!data]);
   useEffect(() => {
-    document.documentElement.dataset.theme = String(data?.settings.appearance || 'light');
+    document.documentElement.dataset.theme = appearance;
     document.documentElement.dataset.reducedMotion = String(!!data?.settings.reduce_motion);
-  }, [data?.settings.appearance, data?.settings.reduce_motion]);
+  }, [appearance, data?.settings.reduce_motion]);
   const wasPreparing = useRef(false);
   useEffect(() => {
     if (!wasPreparing.current && data?.state.preparing) setNotice(null, 'preparation-result');
@@ -204,7 +205,7 @@ export function App() {
     return [{ label: '新录音', disabled: blocked, run: () => newRecording(item.id) },
       { label: '新建子文件夹', disabled: blocked, run: () => setEditor({ title: '新建子文件夹', save: name => request('folder.create', { name, parent: item.id }) }) }, ...actions(item)];
   }
-  return <Tooltip.Provider delayDuration={550}><div className={`app ${data.platform}`} style={material}>
+  return <Tooltip.Provider delayDuration={550}><div className={`app ${data.platform}`}>
     <header className="titlebar" aria-label="窗口拖动区域" />
     <div className="page-stack" ref={pageTransition}>{section === 'settings' && <SettingsPage audioBusy={audioBusy} audioMessage={audioMessage} updatesBusy={updatesBusy} update={updateEvent} initialCategory={settingsCategory} data={data} values={data.settings} state={state} onClose={() => setSection('recording')} onDeleted={async () => { const result = await perform('trash.list'); if (result) setDeleted(result); }} perform={perform} onPatch={setSettings} onCategory={setSettingsCategory} />}<div className="workspace-layout" hidden={section !== 'recording'}>
       <ResizableSidebar preferred={data.layout?.sidebar_width} onCommit={async width => {
@@ -215,11 +216,11 @@ export function App() {
         <LibraryTree library={data.library} current={state.item?.id} folder={folder} blocked={blocked} onOpen={open} onFolder={setFolder} actions={actions} folderActions={folderActions} /><div className="sidebar-bottom"><Button className="sidebar-action" variant="quiet" aria-label="最近删除" title="最近删除" onClick={async () => { const result = await perform('trash.list'); if (result) setDeleted(result); }}><Icon name="trash" /><span className="sidebar-label">最近删除</span></Button>
         <Button className="sidebar-action" variant="quiet" aria-label={updatesBusy ? '正在检查…' : '检查更新'} title={'检查更新'} disabled={updatesBusy} onClick={() => perform('updates.check')}><Icon name="download" /><span className="sidebar-label">{updatesBusy ? '正在检查…' : '检查更新'}</span></Button><Button className="sidebar-action" variant="quiet" aria-label="设置" title="设置" onClick={() => setSection('settings')}><Icon name="settings" /><span className="sidebar-label">设置</span></Button></div>
       </ResizableSidebar><main className="workspace"><header className="workspace-header"><InlineTitle key={state.generation} value={state.item?.name || state.draft?.name || '新录音'} disabled={busy || state.migrating || state.closing || !!state.save_error} onSave={name => request('item.rename', { identifier: state.item?.id ?? null, name })} />
-        <div className="header-actions">{data.settings.beta_features && <Button className="knowledge-header" variant="quiet" disabled={!state.item} onClick={() => perform('knowledge.window')}>课程资料与笔记 · Beta</Button>}
+        <div className="header-actions">{data.settings.beta_features && <Button className="knowledge-header" variant="quiet" disabled={!state.item} onClick={() => perform('knowledge.window')}>课程助手 · Beta</Button>}
           <ActionMenu actions={[
             { label: '悬浮字幕', run: () => perform('overlay.toggle') },
             { label: '导出定稿', disabled: !canExport, run: () => perform('recording.export') },
-            ...(data.settings.beta_features ? [{ label: '课程资料与笔记 · Beta', disabled: !state.item, run: () => perform('knowledge.window') }] : []),
+            ...(data.settings.beta_features ? [{ label: '课程助手 · Beta', disabled: !state.item, run: () => perform('knowledge.window') }] : []),
             { label: '查找字幕', disabled: !state.item, run: () => setSearchOpen(true) },
             { label: '导出 TXT', disabled: !canExport, run: () => { perform('recording.export', { format: 'txt' }); } },
             { label: '导出 Markdown', disabled: !canExport, run: () => { perform('recording.export', { format: 'md' }); } },

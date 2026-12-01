@@ -64,6 +64,7 @@ async function main() {
  deadline=Date.now()+10000;
  let course;
  while(!(course=app.windows().find(win=>win.url().includes('#knowledge')))){assert(Date.now()<deadline);await pause(30);}
+ await course.getByRole('tab',{name:'课件',exact:true}).click();
  await course.getByRole('checkbox',{name:'允许云端读取课件图像',exact:true}).waitFor();
  await course.locator('.knowledge-status').filter({hasText:'本机已保存'}).waitFor();
  // Display-only busy/consent fixture: never authorize a real cloud request.

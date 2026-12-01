@@ -26,6 +26,8 @@ class KnowledgeStore:
                 CREATE TABLE IF NOT EXISTS notes (
                     id TEXT PRIMARY KEY, section TEXT NOT NULL, data TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, data TEXT NOT NULL, result TEXT);
+                CREATE TABLE IF NOT EXISTS conversation (
+                    id TEXT PRIMARY KEY, course_id TEXT NOT NULL, scope TEXT NOT NULL, data TEXT NOT NULL);
             ''')
             for key, value in [('schema', '1'), ('session_id', session_id), ('notes_version', '0'), ('event_seq', '0')]:
                 db.execute('INSERT OR IGNORE INTO meta VALUES (?, ?)', (key, value))
@@ -186,6 +188,21 @@ class KnowledgeStore:
         view, selected, used = self.view(), {}, 0
         pending = []
         identifier = uuid4().hex
+        if mode == 'question':
+            sources = {key: row for key, row in view['sources'].items()
+                       if row['saved'] and row['final'] and not row['deleted']}
+            notes = [note for note in view['notes'] if note['status'] == 'valid'
+                     and all(ref['id'] in sources for ref in note.get('refs', []))]
+            if section:
+                if section not in {'课堂讲述', *(row['section'] for row in sources.values()),
+                                   *(note['section'] for note in notes)}:
+                    raise ValueError('所选章节已不存在，请刷新。')
+                notes = [note for note in notes if note['section'] == section]
+            sections = tuple(dict.fromkeys(note['section'] for note in notes))
+            job = NoteJob(identifier, self.epoch, view['notes_version'], sources, sections, tuple(notes),
+                          course_version, event_seq=view['event_seq'], question=question, mode=mode)
+            return self._remember_job(job)
+
         def build(sources, notes=(), remaining=()):
             sections = (section,) if section else tuple(dict.fromkeys([
                 '课堂讲述', *(row['section'] for row in sources.values() if mode == 'notes'),
@@ -237,11 +254,8 @@ class KnowledgeStore:
                 raise ValueError('所选章节已不存在，请刷新。')
         notes = [note for note in view['notes'] if (not section or note['section'] == section)
                  and (note_ids is None or note['id'] in note_ids)
-                 and (mode == 'question' or not note.get('user_locked'))
+                 and not note.get('user_locked')
                  and (mode != 'notes' or note['status'] != 'valid')]
-        if mode == 'question':
-            ranked = rank_sources(question, {note['id']: {'text': note['text'], 'title': note['section']} for note in notes})[:6]
-            notes = [note for note in notes if note['id'] in ranked]
         # Re-check an old conclusion using its original current evidence as well as new speech.
         chosen, remaining, oversized = [], [], []
         for note in notes:
@@ -267,10 +281,12 @@ class KnowledgeStore:
             return None
         if mode == 'organize' and remaining and not chosen:
             raise ValueError('当前笔记或证据无法纳入单批预算，请先核对未保存原文或缩短过长笔记；原内容保留。')
-        job = build(selected, chosen, remaining if mode != 'question' else ())
+        return self._remember_job(build(selected, chosen, remaining))
+
+    def _remember_job(self, job):
         with self.connection() as db:
-            job = replace(job, event_seq=int(self._meta(db, 'event_seq')))
-            metadata = {**asdict(job), 'sources': {key: source['source_version'] for key, source in job.sources.items()}, 'notes': []}
+            versions = {key: source['source_version'] for key, source in job.sources.items()}
+            metadata = asdict(replace(job, sources=versions, notes=()))
             db.execute('INSERT INTO jobs VALUES (?, ?, NULL)', (job.id, json.dumps(metadata, ensure_ascii=False)))
             db.execute('DELETE FROM jobs WHERE rowid NOT IN (SELECT rowid FROM jobs ORDER BY rowid DESC LIMIT 20)')
         return job
@@ -290,6 +306,27 @@ class KnowledgeStore:
             self._validate_job(db, job)
             if require_latest and int(self._meta(db, 'event_seq')) != job.event_seq:
                 raise ValueError('问答期间出现新证据，请重新提问。')
+
+    def conversation(self, course_id, scope=None):
+        """Display recent turns; only matching evidence snapshots may re-enter a model request."""
+        with self.connection() as db:
+            rows = db.execute('SELECT data FROM conversation WHERE course_id=? AND (? IS NULL OR scope=?) '
+                              'ORDER BY rowid DESC LIMIT 20', (course_id, scope, scope)).fetchall()
+            return [json.loads(row['data']) for row in reversed(rows)]
+
+    def save_turn(self, job, course_id, scope, result):
+        with self.connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            self._validate_job(db, job)
+            if int(self._meta(db, 'event_seq')) != job.event_seq:
+                raise ValueError('对话期间出现新证据，请重新提问。')
+            sources = {ref['id']: {key: job.sources[ref['id']].get(key) for key in
+                       ('kind', 'start', 'end', 'page', 'title', 'source_version', 'evidence_type')}
+                       for ref in result['refs']}
+            turn = dict(id=job.id, session_id=self.session_id, course_id=course_id, question=job.question,
+                        **result, sources=sources, event_seq=job.event_seq, notes_version=job.notes_version)
+            db.execute('INSERT INTO conversation VALUES (?,?,?,?)',
+                       (job.id, course_id, scope, json.dumps(turn, ensure_ascii=False)))
 
     def publish(self, job, patch):
         """Validate the complete patch and all actual inputs before one atomic transaction."""

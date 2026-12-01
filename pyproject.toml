@@ -20,7 +20,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8,<10", "ruff>=0.9", "cryptography==50.0.2"]
 release = ["cryptography==50.0.2"]
-knowledge = ["deepagents==0.7.23", "langchain-deepseek==1.1.1", "pypdf==6.19.0", "keyring==25.7.0"]
+knowledge = ["langchain-deepseek==1.1.1", "langchain-openai==1.7.0", "pypdf==6.19.0", "keyring==25.7.0"]
 
 [project.scripts]
 agentscribe = "linguaflow.desktop_launcher:main"

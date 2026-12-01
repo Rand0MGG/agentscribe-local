@@ -13,6 +13,7 @@ def test_close_reaps_descendant_holding_transport(tmp_path, launcher_exits, oper
     child = tmp_path / 'course_worker.py'
     child.write_text('''import subprocess, sys, time, json, os
 from pathlib import Path
+assert 'OPENAI_CUSTOM_HEADERS' not in os.environ and 'OPENAI_PROJECT_ID' not in os.environ
 p = subprocess.Popen([sys._base_executable, '-c', 'import time; time.sleep(60)'])
 pid_file = Path(__file__).with_suffix('.pid')
 pending = pid_file.with_suffix('.pid.pending')
@@ -94,7 +95,8 @@ finally:
 '''
     result = subprocess.run([sys.executable, '-c', code, str(child), str(launcher_exits), operation],
                             capture_output=True, text=True, encoding='utf-8', timeout=30,
-                            env={**os.environ, 'QT_QPA_PLATFORM': 'offscreen'})
+                            env={**os.environ, 'QT_QPA_PLATFORM': 'offscreen', 'OPENAI_PROJECT_ID': 'other-project',
+                                 'OPENAI_CUSTOM_HEADERS': 'Authorization: Bearer ambient-key'})
     assert result.returncode == 0, result.stdout + result.stderr
 
 

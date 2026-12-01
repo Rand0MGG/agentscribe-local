@@ -16,6 +16,50 @@
     },
     "result": "Settings"
   },
+  "api.list": {
+    "owner": "api_connections",
+    "handler": "view",
+    "forward": true,
+    "params": {},
+    "result": "APIConnectionsView"
+  },
+  "api.save": {
+    "owner": "api_connections",
+    "handler": "save",
+    "forward": true,
+    "params": {
+      "name": { "type": "string" },
+      "provider": { "type": "string", "ts": "'openai' | 'deepseek'" },
+      "base_url": { "type": "string", "optional": true },
+      "api_key": { "type": "string", "optional": true },
+      "id": { "type": "string", "optional": true }
+    },
+    "result": "APIConnectionsView & { saved_id: string }"
+  },
+  "api.remove": {
+    "owner": "api_connections",
+    "handler": "remove",
+    "forward": true,
+    "params": { "id": { "type": "string" } },
+    "result": "APIConnectionsView"
+  },
+  "api.refresh": {
+    "owner": "api_connections",
+    "handler": "refresh",
+    "forward": true,
+    "params": { "id": { "type": "string" } },
+    "result": "APIConnectionsView"
+  },
+  "api.select": {
+    "owner": "api_connections",
+    "handler": "select",
+    "forward": true,
+    "params": {
+      "connection_id": { "type": "string" },
+      "model": { "type": "string" }
+    },
+    "result": "APIConnectionsView"
+  },
   "library.refresh": {
     "handler": "refresh",
     "forward": true,

@@ -26,11 +26,21 @@ def read_manifest(library, identifier):
             or value['course_id'] and not re.fullmatch('[0-9a-f]{32}', value['course_id'])):
         raise ValueError('课程关联或上传许可格式无效；不会因损坏配置启用云端。')
     context_text(value.get('asr_context', {}))
+    if 'notes_recipient' in value:
+        from .permissions import migrate_grants
+        migrate_grants(value, 'notes_recipient', 'notes_cloud')
+        write_manifest(library, value)
     return value
 
 
 def write_manifest(library, value):
     write_json(library.root, manifest_path(library, value['session_id']), value)
+
+
+def has_notes_grant(manifest):
+    grants = manifest.get('cloud_grants', {})
+    return (manifest.get('notes_cloud') is True or isinstance(grants, dict)
+            and any(isinstance(fields, list) and 'notes_cloud' in fields for fields in grants.values()))
 
 
 def session_context(library, identifier):

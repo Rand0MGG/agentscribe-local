@@ -85,7 +85,7 @@ def test_worker_prepares_native_pages_without_cloud_consent(monkeypatch, samples
     def forbidden(**kwargs):
         raise AssertionError('Offline preview must not create a cloud service')
 
-    monkeypatch.setattr(module, 'DeepSeekService', forbidden)
+    monkeypatch.setattr(module, 'CourseModelService', forbidden)
 
     async def scenario():
         worker = KnowledgeWorker(events.append)
@@ -458,7 +458,7 @@ def test_new_format_worker_previews_and_dispatches_every_actual_page(monkeypatch
             return {'text': f'Visible course page {block.page}', 'terms': [], 'uncertainties': []}
         async def close(self):
             pass
-    monkeypatch.setattr(module, 'DeepSeekService', Service)
+    monkeypatch.setattr(module, 'CourseModelService', Service)
     async def scenario():
         worker = module.KnowledgeWorker(events.append)
         await worker.command({'operation': 'open', 'root': str(library.root), 'identifier': item['id'],

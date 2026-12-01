@@ -146,8 +146,9 @@ library.save(item,[Caption(1,0,5,'Language is more than a sequence of words. It 
       await send('state',original);
       await size(1280,797);
       await settings({ beta_features:true });
-      const opened = theme === 'light' ? app.waitForEvent('window') : null; await page.getByRole('button',{name:'课程资料与笔记 · Beta',exact:true}).click();
+      const opened = theme === 'light' ? app.waitForEvent('window') : null; await page.getByRole('button',{name:'课程助手 · Beta',exact:true}).click();
       const knowledge = theme === 'light' ? await opened : app.windows().find(p => p.url().endsWith('#knowledge'));
+      await knowledge.getByRole('tab', {name:'课件', exact:true}).click();
       await knowledge.getByText(/本机已保存.*视觉读取/).waitFor();
       for (const [tab,slug] of [['课件','materials'],['识别术语','terms'],['课堂笔记','notes']]) { await knowledge.getByRole('tab',{name:tab,exact:true}).click(); await shot(`knowledge-${slug}-${theme}`,knowledge); }
       await knowledge.keyboard.press('Escape');

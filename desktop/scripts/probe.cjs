@@ -201,9 +201,10 @@ library.save(item, [
       throw new Error(`Course window native visibility did not become ${visible}`);
     }
     const knowledgeOpened = desktop.waitForEvent('window');
-    await page.getByRole('button', { name: '课程资料与笔记 · Beta', exact: true }).click();
+    await page.getByRole('button', { name: '课程助手 · Beta', exact: true }).click();
     const knowledge = await knowledgeOpened;
     knowledge.on('pageerror', error => errors.push(error.message));
+    await knowledge.getByRole('tab', {name:'课件', exact:true}).click();
     await knowledge.getByText(/本机已保存.*视觉读取/).waitFor();
     assert(await knowledge.evaluate(() => window.agentScribe.request('recording.new').then(() => false, () => true)));
     await knowledge.getByRole('tab', { name: '识别术语', exact: true }).click();
@@ -222,7 +223,7 @@ library.save(item, [
     await knowledge.screenshot({ path: path.join(evidence, 'knowledge-dark.png'), scale: 'css' });
     await knowledge.keyboard.press('Escape');
     await waitKnowledgeVisible(false);
-    await page.getByRole('button', { name: '课程资料与笔记 · Beta', exact: true }).click();
+    await page.getByRole('button', { name: '课程助手 · Beta', exact: true }).click();
     await waitKnowledgeVisible(true);
     assert.equal(await knowledge.getByRole('textbox', { name: '术语 1', exact: true }).inputValue(), '上下文 · Context');
     await knowledge.keyboard.press('Escape');

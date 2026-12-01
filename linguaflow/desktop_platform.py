@@ -88,16 +88,16 @@ def wallpaper_source(path, directory):
 
 
 def material(path, size, appearance, previous):
-    import numpy as np
-    from scipy.ndimage import gaussian_filter, zoom
-
-    from .electron_tools import run_tool
-    from .ui_theme import GLASS_BLUR_RADIUS, GLASS_WALLPAPER_OPACITY, theme_colors
     width, height = size
     stamp = Path(path).stat().st_mtime_ns if path and Path(path).is_file() else 0
     signature = [path, stamp, width, height, appearance]
     if signature == previous:
         return dict(signature=signature, unchanged=True)
+    import numpy as np
+    from scipy.ndimage import gaussian_filter, zoom
+
+    from .electron_tools import run_tool
+    from .ui_theme import GLASS_BLUR_RADIUS, GLASS_WALLPAPER_OPACITY, theme_colors
     base = theme_colors(appearance)['glass']
     color = tuple(int(base.lstrip('#')[i:i+2], 16) for i in (0, 2, 4))
     canvas = np.empty((height, width, 4), dtype=np.uint8)
@@ -114,12 +114,17 @@ def material(path, size, appearance, previous):
         blurred = gaussian_filter(pixels, sigma=(GLASS_BLUR_RADIUS/8, GLASS_BLUR_RADIUS/8, 0), mode='nearest', output=np.float32)
         expanded = zoom(blurred[:, :, :3], (height/small_height, width/small_width, 1), order=1)
         canvas[:, :, :3] = np.rint(canvas[:, :, :3]*(1-GLASS_WALLPAPER_OPACITY)+expanded*GLASS_WALLPAPER_OPACITY).clip(0,255).astype(np.uint8)
-    y, x = np.indices((height, width), dtype=np.uint64)
-    value = (((x % 32)+(y % 32)*32+1)*2654435761) & 0xffffffff
+    # The grain repeats every 32 rows. At 4K, full-screen coordinate and
+    # float blending arrays otherwise cost hundreds of MB per refresh.
+    y, x = np.indices((32, width), dtype=np.uint64)
+    value = (((x % 32)+y*32+1)*2654435761) & 0xffffffff
     value ^= value >> 13
     alpha = ((value >> 1) % 3).astype(np.float32)[:, :, None]/255
-    shade = ((value & 1)*255).astype(np.float32)[:, :, None]
-    canvas[:, :, :3] = np.rint(canvas[:, :, :3]*(1-alpha)+shade*alpha).astype(np.uint8)
+    inverse = 1-alpha
+    tint = ((value & 1)*255).astype(np.float32)[:, :, None]*alpha
+    for top in range(0, height, 32):
+        rows = canvas[top:top+32, :, :3]
+        rows[:] = np.rint(rows*inverse[:len(rows)]+tint[:len(rows)])
     return dict(signature=signature, unchanged=False, image='data:image/png;base64,'+base64.b64encode(png_rgba(canvas)).decode('ascii'))
 
 
@@ -141,7 +146,12 @@ def main():
     saved = context()
     explicit = os.environ.get('AGENTSCRIBE_DESKTOP_PREFERENCES') or saved.get('preferences')
     prefs = SettingsStore(explicit, SettingsStore.Format.IniFormat) if explicit else SettingsStore()
+    from .ui_theme import GLASS_BLUR_RADIUS, GLASS_WALLPAPER_OPACITY, theme_colors
+    appearance = 'dark' if prefs.value('appearance') == 'dark' else 'light'
     result = interaction_hints()
+    result['backdrop'] = dict(path=wallpaper_path(args.position), appearance=appearance,
+                              base=theme_colors(appearance)['glass'], blur=GLASS_BLUR_RADIUS,
+                              tint=GLASS_WALLPAPER_OPACITY)
     geometry = legacy_geometry(prefs.value('overlay_geometry'))
     if geometry:
         result['overlayBounds'] = geometry

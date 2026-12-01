@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 
 export const outCubic = (t: number) => 1 - (1 - t) ** 3;
 export const inOutCubic = (t: number) => t < .5 ? 4 * t ** 3 : 1 - (-2 * t + 2) ** 3 / 2;
@@ -61,14 +61,4 @@ export function usePageTransition(key: string, navigation = false) {
     };
   }, [key, navigation]);
   return ref;
-}
-
-export function useMaterial(appearance: string) {
-  const [material, setMaterial] = useState<{ appearance: string; image: string; width: number; height: number; x: number; y: number } | null>(null);
-  useEffect(() => {
-    const bridge = window.agentScribe;
-    bridge?.request('material.get').then(setMaterial).catch(() => {});
-    return bridge?.subscribe(({ event, data }) => { if (event === 'material') setMaterial(data); });
-  }, []);
-  return material?.appearance === appearance ? { backgroundImage: `url("${material.image}")`, backgroundSize: `${material.width}px ${material.height}px`, backgroundPosition: `${material.x}px ${material.y}px` } : {};
 }

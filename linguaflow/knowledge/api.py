@@ -1,17 +1,18 @@
-"""One optional DeepSeek client, OS credentials and budgets for every model call."""
+"""Route course requests through the selected connection with shared consent and budgets."""
 import asyncio
 import base64
 import json
+import re
 from functools import lru_cache
 from typing import Literal
 
+from ..api_connections import DEFAULT_URLS, LEGACY_ROUTE, is_loopback_endpoint
 from .glossary import term_text
+from .permissions import recipient
 from .rendering import image_bytes
 from .retrieval import rank_sources
 from .schemas import DEFAULT_TEXT_MODEL, note_content
 
-CREDENTIAL_SERVICE = 'AgentScribe'
-CREDENTIAL_ACCOUNT = 'DeepSeek'
 MAX_REQUESTS = 12
 MAX_TOTAL_TOKENS = 64000
 MAX_INPUT_BYTES = 16000
@@ -19,6 +20,30 @@ OUTPUT_TOKENS = 2048
 PAGE_OUTPUT_TOKENS = 8192
 MAX_REQUEST_IMAGES = 2
 IMAGE_TOKEN_RESERVE = 2048
+
+
+def model_identity(route):
+    return (recipient(route), route.model, route.selection_revision) if route else None
+
+
+def require_complete_response(message):
+    metadata = message.response_metadata
+    if (metadata.get('finish_reason') == 'length'
+            or (metadata.get('incomplete_details') or {}).get('reason') == 'max_output_tokens'):
+        raise ValueError('模型输出达到长度上限，未保存不完整结果；请拆分密集页面或减少本批内容。')
+    if metadata.get('status') not in (None, 'completed') or metadata.get('finish_reason') == 'content_filter':
+        raise ValueError('模型未完成本轮输出，请缩小问题范围后重试。')
+
+
+def final_response_text(message):
+    if isinstance(message.content, str):
+        return message.content
+    blocks = [block for block in message.content if isinstance(block, dict)]
+    if any(block.get('type') == 'refusal' for block in blocks):
+        raise ValueError('模型拒绝了本次请求，请调整问题后重试。')
+    text = [block for block in blocks if block.get('type') == 'text']
+    final = [block for block in text if block.get('phase') == 'final_answer']
+    return ''.join(block['text'] for block in (final or [block for block in text if not block.get('phase')]))
 
 
 def request_size(value):
@@ -44,27 +69,6 @@ def request_size(value):
 
 def public_source(source):
     return {key: value for key, value in source.items() if key not in ('image_path', 'image_hash')}
-
-
-def credential_backend():
-    import keyring
-    backend = keyring.get_keyring()
-    if not type(backend).__module__.startswith(('keyring.backends.Windows', 'keyring.backends.macOS')):
-        raise RuntimeError('系统凭据存储不可用；不会将密钥改存为明文。')
-    return backend
-
-
-def save_credential(value):
-    if not isinstance(value, str) or not value.strip() or len(value) > 512:
-        raise ValueError('请输入有效的 DeepSeek API 密钥。')
-    credential_backend().set_password(CREDENTIAL_SERVICE, CREDENTIAL_ACCOUNT, value.strip())
-
-
-def read_credential():
-    value = credential_backend().get_password(CREDENTIAL_SERVICE, CREDENTIAL_ACCOUNT)
-    if not value:
-        raise RuntimeError('请先在课程资料页配置 DeepSeek API 密钥。')
-    return value
 
 
 @lru_cache(maxsize=1)
@@ -112,6 +116,10 @@ def page_output_type():
     return PageReading
 
 
+class InputBudgetExceeded(ValueError):
+    """A single input was rejected locally, before reserving a provider request."""
+
+
 class RequestBudget:
     """Reserve before dispatch; missing usage remains an uncertain conservative charge."""
     def __init__(self, notify=lambda value: None):
@@ -129,7 +137,7 @@ class RequestBudget:
         size, images = request_size([messages, tools])
         amount = size + self.output_tokens + images * IMAGE_TOKEN_RESERVE
         if size > MAX_INPUT_BYTES:
-            raise ValueError('本次模型输入超出预算，请减少材料或按章节整理。')
+            raise InputBudgetExceeded('本次模型输入超出预算，请减少材料或按章节整理。')
         if self.calls >= self.max_requests or self.tokens + amount > self.max_tokens:
             raise ValueError('本次任务预算已用完；已保存结果保留，可稍后分批继续。')
         self.calls += 1
@@ -168,40 +176,68 @@ class RequestBudget:
                     if usage:
                         usage = {'total_tokens': usage.get('total_tokens')}
                 budget.finish(run_id, usage)
+                # Reject partial tool calls before either course agent can execute them.
+                for group in response.generations:
+                    for generation in group:
+                        require_complete_response(generation.message)
             def on_llm_error(self, error, *, run_id, **kwargs):
                 budget.finish(run_id, None)
         return BudgetCallback()
 
 
-class DeepSeekService:
-    def __init__(self, model_id=DEFAULT_TEXT_MODEL, notify=lambda value: None, model=None, before_request=None,
-                 before_image_request=None, page_count=0, images_enabled=False):
+class CourseModelService:
+    def __init__(self, route=LEGACY_ROUTE, notify=lambda value: None, model=None, before_request=None,
+                 before_image_request=None, page_count=0, images_enabled=False, resolve=None):
         self.budget = RequestBudget(notify)
-        self.model_id, self.images_enabled = model_id, images_enabled
+        self.uses_responses = (route.provider == 'openai' and route.base_url == DEFAULT_URLS['openai']
+            and re.fullmatch(r'gpt-6(?:\.\d+)?-(?:astra|sol|terra|luna)(?:-\d{4}-\d{2}-\d{2})?', route.model) is not None)
         if page_count:
             self.budget.output_tokens = PAGE_OUTPUT_TOKENS
             self.budget.max_requests = page_count
             self.budget.max_tokens = page_count * (MAX_INPUT_BYTES + PAGE_OUTPUT_TOKENS + IMAGE_TOKEN_RESERVE)
         self.http = None
         if model is None:
-            credential = read_credential()
+            if resolve is not None:
+                resolved = resolve()
+                if model_identity(route) != model_identity(resolved):
+                    raise ValueError('所选 API 连接或模型已变化，请重新开始任务。')
+                route = resolved
+            if not route.api_key:
+                raise ValueError('请在 API 管理中为所选连接设置密钥。')
             import httpx
-            from langchain_deepseek import ChatDeepSeek
-            self.http = httpx.AsyncClient(timeout=30)
-            model = ChatDeepSeek(model=model_id, api_key=credential,
-                api_base='https://api.deepseek.com', max_retries=0, timeout=30,
-                max_tokens=self.budget.output_tokens, extra_body={'thinking': {'type': 'disabled'}},
-                http_async_client=self.http, callbacks=[self.budget.callback(before_request, before_image_request)])
+            if route.provider == 'deepseek':
+                from langchain_deepseek import ChatDeepSeek
+                client = ChatDeepSeek
+                options = {'api_base': route.base_url, 'extra_body': {'thinking': {'type': 'disabled'}}}
+            elif route.provider == 'openai':
+                from langchain_openai import ChatOpenAI
+                client = ChatOpenAI
+                options = {'base_url': route.base_url, 'use_responses_api': self.uses_responses}
+                if self.uses_responses:
+                    options.update(store=False, include=['reasoning.encrypted_content'], output_version='responses/v1')
+            else:
+                raise ValueError('所选连接的 API 协议不受支持，请在 API 管理中检查。')
+            transport = dict(timeout=30, follow_redirects=False, trust_env=not is_loopback_endpoint(route.base_url))
+            self.http = httpx.AsyncClient(**transport)
+            model = client(model=route.model, api_key=route.api_key, max_retries=0, timeout=30,
+                max_tokens=self.budget.output_tokens, http_async_client=self.http,
+                http_client=httpx.Client(**transport),
+                callbacks=[self.budget.callback(before_request, before_image_request)], **options)
         else:
             model = model.model_copy(update={'callbacks': [*(model.callbacks or []),
                 self.budget.callback(before_request, before_image_request)]})
         self.model = model
+        self.supports_images = ((route.provider == 'deepseek' and route.model == DEFAULT_TEXT_MODEL
+                                and route.base_url == LEGACY_ROUTE.base_url) or
+            (route.provider == 'openai' and route.base_url == DEFAULT_URLS['openai']
+             and (model.profile or {}).get('image_inputs') is True))
+        self.images_enabled = images_enabled and self.supports_images
 
     def user_content(self, content, images=()):
         if not images:
             return json.dumps(content, ensure_ascii=False)
-        if self.model_id != DEFAULT_TEXT_MODEL:
-            raise ValueError('当前课程模型未声明视觉输入能力，未发送页面；请使用 DeepSeek Flash。')
+        if not self.supports_images:
+            raise ValueError('当前连接的模型未声明视觉输入能力，请选择支持图像的课程模型。')
         if len(images) > MAX_REQUEST_IMAGES:
             raise ValueError('单次页面图片过多。')
         return [{'type': 'text', 'text': json.dumps(content, ensure_ascii=False)}, *[
@@ -222,14 +258,19 @@ class DeepSeekService:
         messages = [('system', system + '\nReturn only a valid JSON object matching this schema: '
                      + json.dumps(schema.model_json_schema(), ensure_ascii=False)),
                     ('user', self.user_content(content, images))]
+        response_format = {'type': 'json_object'}
+        if self.uses_responses:
+            from langchain_core.utils.function_calling import convert_to_openai_function
+            parameters = convert_to_openai_function(schema, strict=True)['parameters']
+            response_format = {'type': 'json_schema', 'json_schema': {
+                'name': schema.__name__, 'strict': True, 'schema': parameters}}
         try:
             with tracing_context(enabled=False):
-                response = await asyncio.wait_for(self.model.bind(response_format={'type': 'json_object'}).ainvoke(messages), 90)
+                response = await asyncio.wait_for(self.model.bind(response_format=response_format).ainvoke(messages), 90)
         except LengthFinishReasonError:
             raise ValueError('模型输出达到长度上限，未保存不完整结果；请拆分密集页面或减少本批内容。') from None
-        if response.response_metadata.get('finish_reason') == 'length':
-            raise ValueError('模型输出达到长度上限，未保存不完整结果；请拆分密集页面或减少本批内容。')
-        return schema.model_validate_json(response.content).model_dump()
+        require_complete_response(response)
+        return schema.model_validate_json(final_response_text(response)).model_dump()
 
     async def read_page(self, block, image):
         visual_id = block.id + ':visual'
