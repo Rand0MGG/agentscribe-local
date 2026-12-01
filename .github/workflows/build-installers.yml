@@ -37,16 +37,12 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        id: python
         with:
           python-version: '3.12'
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+      - uses: ./.github/actions/prepare-package-frontend
         with:
-          node-version: '24'
-          cache: npm
-          cache-dependency-path: desktop/package-lock.json
-      - name: Prepare locked frontend dependencies
-        working-directory: desktop
-        run: npm ci && npx install-electron --no && npm run build
+          python-path: ${{ steps.python.outputs.python-path }}
       - name: Verify source and build host
         env:
           CANDIDATE_SHA: ${{ github.sha }}

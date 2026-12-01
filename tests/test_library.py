@@ -226,18 +226,25 @@ def test_invalid_names_are_rejected_without_creating_files(tmp_path, name):
 
 
 @pytest.mark.p0
-def test_duplicates_and_restore_do_not_overwrite(tmp_path):
+@pytest.mark.parametrize(('original', 'equivalent'), [
+    ('录音', '录音'), ('Café', 'Cafe\u0301'), ('Cafe\u0301', 'Café'),
+])
+def test_duplicates_and_restore_do_not_overwrite(tmp_path, original, equivalent):
     library = Library(tmp_path)
-    first = library.create("inbox", {}, name="录音")
-    second = library.create("inbox", {}, name="录音")
-    assert second["name"] == "录音 (2)"
+    first = library.create("inbox", {}, name=original)
+    second = library.create("inbox", {}, name=equivalent)
+    assert second["name"] == equivalent + " (2)"
     with pytest.raises(FileExistsError):
-        library.rename(second, "录音")
+        library.rename(second, equivalent)
     library.save(first, [Caption(1, 0, 1, "original", "en")])
     token = library.trash(first)
-    replacement = library.create("inbox", {}, name="录音")
+    replacement = library.create("inbox", {}, name=equivalent)
     restored = library.restore_deleted(token)
-    assert restored.name == "录音 (3)"
+    assert restored.name == original + " (3)"
+    moved = library.create(library.folder("另一个课程")["id"], {}, name=original)
+    library.move(moved, "inbox")
+    library = Library(tmp_path)
+    assert library.directory(moved["id"]).name == original + " (4)"
     assert library.load(first)[1][0].source == "original"
     assert library.load(replacement)[1] == []
     assert library.deleted() == []
@@ -393,11 +400,14 @@ def test_failed_create_never_indexes_an_empty_folder(tmp_path, monkeypatch):
 
 
 @pytest.mark.p1
-def test_case_only_rename_persists_after_reopen(tmp_path):
+@pytest.mark.parametrize(('before', 'after'), [
+    ('Lecture', 'lecture'), ('Café', 'Cafe\u0301'), ('Cafe\u0301', 'Café'),
+])
+def test_spelling_only_rename_persists_after_reopen(tmp_path, before, after):
     library = Library(tmp_path)
-    item = library.create('inbox', {}, 'Lecture')
-    library.rename(item, 'lecture')
-    assert Library(tmp_path).directory(item['id']).name == 'lecture'
+    item = library.create('inbox', {}, before)
+    library.rename(item, after)
+    assert Library(tmp_path).directory(item['id']).name == after
 
 
 @pytest.mark.p0

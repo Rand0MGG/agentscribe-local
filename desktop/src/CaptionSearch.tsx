@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { Modal } from './components';
+import { macCaptionShortcut } from './Captions';
 import { clock, request, type Page, type RequestResults } from './types';
 
 type SearchProps = {
@@ -76,13 +77,14 @@ function Results({ query, identifier, generation, onLocate }: SearchProps & { qu
       style={{ height: Math.min(maxHeight, total * rowHeight) }}
       onScroll={event => setTop(event.currentTarget.scrollTop)}
       onKeyDown={event => {
-        if (event.key === 'Enter' || event.key === ' ') {
+        const key = macCaptionShortcut(event.nativeEvent) ?? event.key;
+        if (key === 'Enter' || key === ' ') {
           event.preventDefault();
           const hit = rowAt(selected);
           if (hit) void choose(hit.id);
           return;
         }
-        const next = { ArrowDown: selected + 1, ArrowUp: selected - 1, End: total - 1, Home: 0 }[event.key];
+        const next = { ArrowDown: selected + 1, ArrowUp: selected - 1, End: total - 1, Home: 0 }[key];
         if (next === undefined) return;
         event.preventDefault();
         const index = Math.max(0, Math.min(total - 1, next));

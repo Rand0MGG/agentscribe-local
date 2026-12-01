@@ -1,4 +1,4 @@
-"""Mutable caption rows with a lazily rebuilt ID order, independent of Qt."""
+"""Mutable caption rows with a cached chronological order."""
 from collections.abc import MutableMapping
 
 
@@ -11,7 +11,8 @@ class Transcript(MutableMapping):
         return self._rows[identifier]
 
     def __setitem__(self, identifier, caption):
-        if identifier not in self._rows:
+        previous = self._rows.get(identifier)
+        if previous is None or previous.start != caption.start:
             self._ordered = None
         self._rows[identifier] = caption
 
@@ -32,5 +33,5 @@ class Transcript(MutableMapping):
     @property
     def ordered_ids(self):
         if self._ordered is None:
-            self._ordered = tuple(sorted(self._rows))
+            self._ordered = tuple(sorted(self._rows, key=lambda key: (self._rows[key].start, key)))
         return self._ordered

@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'react';
 import { Button } from './components';
-import { Knowledge } from './Knowledge';
+import { Knowledge, type CaptionSource } from './Knowledge';
 import type { Item } from './types';
 
 export function ConversationPane({ visible, item, enabled, pendingRecording, onSettings, onWorkbench, onSeek }: {
   visible: boolean; item: Item | null; enabled: boolean; pendingRecording: boolean;
-  onSettings: () => void; onWorkbench: () => void; onSeek: (seconds: number, identifier: string) => void;
+  onSettings: () => void; onWorkbench: () => void; onSeek: (source: CaptionSource) => void;
 }) {
   // Keep this recording's chat subscribed after its first visit, including while hidden.
   const [visited, setVisited] = useState(false);

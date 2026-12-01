@@ -42,7 +42,12 @@ writer.write(slides)
 import_material(library, folder['id'], slides)
 for name in ('课程录音 A','课程录音 B'):
     item = library.create(folder['id'], asdict(Settings('preview')), name)
-    library.save(item, [Caption(1, 3, 8, 'A spectrum has seven bands.', 'en', '', final=True)], 'complete')
+    captions = [Caption(1, 3, 8, 'A spectrum has seven bands.', 'en', '', final=True)]
+    if name == '课程录音 A':
+        captions.insert(0, Caption(0, 3, 8, 'A prism splits light.', 'en', '', final=True))
+        # Enough rows to scroll away from the source without adding course evidence.
+        captions.extend(Caption(i, i + 8, i + 9, f'Observation {i}.', 'en', final=False) for i in range(2, 32))
+    library.save(item, captions, 'complete')
 `, fixture, path.join(__dirname, 'course-chat-fixture.py')], {cwd: root, encoding: 'utf8'});
 
 let app;
@@ -59,7 +64,16 @@ async function run() {
   let main = await launch();
   main.on('pageerror', error => errors.push(error.message));
   await main.getByRole('button', {name: '课程录音 A', exact: true}).click();
-  await main.evaluate(() => window.agentScribe.request('settings.set', {values: {beta_features: true}}));
+  await main.getByRole('button', {name: '设置', exact: true}).click();
+  await main.getByRole('switch', {name: '课程助手 Beta', checked: false}).waitFor();
+  // Both handlers must submit their patches before either IPC reply arrives.
+  await main.evaluate(() => {
+    document.querySelector('[role="switch"][aria-label="减少动态效果"]').click();
+    document.querySelector('[role="switch"][aria-label="课程助手 Beta"]').click();
+  });
+  await main.getByRole('switch', {name: '减少动态效果', checked: true}).waitFor();
+  await main.getByRole('switch', {name: '课程助手 Beta', checked: true}).waitFor();
+  await main.getByRole('button', {name: '返回录音', exact: false}).click();
   const openChat = async () => {
     const opened = app.waitForEvent('window');
     await main.getByRole('button', {name: '课程助手 · Beta', exact: true}).click();
@@ -133,7 +147,29 @@ async function run() {
   await first.getByText('阅读课堂原文', {exact:true}).waitFor();
   await first.getByText('查看过程', {exact:true}).click();
   await first.locator('.chat-sources summary').click();
+  // Older course windows supplied only the recording and timestamp.
+  await chat.evaluate(async () => {
+    const {state} = await window.agentScribe.request('bootstrap');
+    await window.agentScribe.request('knowledge.locate', {seconds: 11.5, identifier: state.item.id, generation: state.generation});
+  });
+  await main.locator('.caption.located[data-caption="3"]').waitFor();
   await first.getByRole('button', {name: /课堂原文/}).click();
+  const transcript = main.locator('.caption-scroll');
+  const located = main.locator('.caption.located[data-caption="1"]');
+  await located.waitFor();
+  await transcript.press('End');
+  assert(await located.evaluate(card => card.getBoundingClientRect().bottom < card.closest('.caption-scroll').getBoundingClientRect().top));
+  await main.getByRole('button', {name: '更多操作', exact: true}).click();
+  await main.getByRole('menuitem', {name: '查找字幕', exact: true}).click();
+  await main.getByRole('textbox', {name: '搜索当前录音字幕'}).fill('seven bands');
+  await main.getByRole('option').filter({hasText: 'A spectrum has seven bands.'}).click();
+  await main.getByRole('dialog', {name: '查找字幕'}).waitFor({state: 'hidden'});
+  await main.waitForFunction(() => {
+    const card = document.querySelector('.caption.located[data-caption="1"]');
+    if (!card) return false;
+    const target = card.getBoundingClientRect(), viewport = card.closest('.caption-scroll').getBoundingClientRect();
+    return target.top >= viewport.top && target.bottom <= viewport.bottom;
+  });
   await send('接着解释刚才的答案。', '上一轮的七个波段来自这句课堂原文。');
   await chat.getByRole('navigation', {name:'本次提问'}).getByRole('button', {name:'请说明这节课的波段。'}).click();
   assert(await first.evaluate(element => document.activeElement === element));

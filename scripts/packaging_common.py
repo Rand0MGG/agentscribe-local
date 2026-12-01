@@ -3,6 +3,7 @@ import hashlib
 import shutil
 import subprocess
 import tarfile
+import tempfile
 import urllib.request
 from pathlib import Path
 
@@ -85,16 +86,24 @@ def copy_application(root, destination):
 
 def obtain(item, base, download=False):
     path = base / item['filename']
-    if not path.is_file() and download:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(path.suffix + '.part')
+    if path.is_file() and digest(path) == item['sha256']:
+        return path
+    if not download:
+        raise ValueError('缺少已校验的依赖，请先使用 --fetch：' + item['filename'])
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='.download-', dir=path.parent) as stage:
+        temporary = Path(stage) / 'asset'
         with urllib.request.urlopen(item['url'], timeout=90) as response, temporary.open('wb') as handle:
             shutil.copyfileobj(response, handle)
         if digest(temporary) != item['sha256']:
             raise ValueError('下载校验失败：' + item['filename'])
-        temporary.replace(path)
-    if not path.is_file() or digest(path) != item['sha256']:
-        raise ValueError('缺少已校验的依赖，请先使用 --fetch：' + item['filename'])
+        try:
+            temporary.replace(path)
+        except PermissionError:
+            # Another fetch can have published the same asset, already open on Windows.
+            if not path.is_file() or digest(path) != item['sha256']:
+                raise
     return path
 
 

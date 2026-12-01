@@ -1,0 +1,23 @@
+name: Prepare desktop frontend
+description: Install and build the locked Electron frontend for desktop tests and packaging
+inputs:
+  python-path:
+    description: Python executable for this build (defaults to the desktop's repository .venv)
+    required: false
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: desktop/**/package-lock.json
+    - name: Prepare Electron and renderer
+      shell: bash
+      working-directory: desktop
+      env:
+        AGENTSCRIBE_DESKTOP_PYTHON: ${{ inputs.python-path }}
+      run: |
+        npm ci
+        npx install-electron --no
+        npm run build

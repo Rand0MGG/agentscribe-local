@@ -50,6 +50,35 @@ def drain(service):
 
 
 @pytest.mark.p1
+def test_settings_replies_and_close_stay_ordered_during_course_shutdown(desktop, monkeypatch):
+    from types import SimpleNamespace
+
+    def request(identifier, method, **params):
+        desktop.dispatch({'version': 1, 'id': identifier, 'method': method, 'params': params})
+
+    def close_course():
+        # The real KnowledgeClient.close pumps pending IPC while its worker exits.
+        desktop.knowledge = None
+        request(2, 'settings.set', values={'appearance': 'invalid'})
+        request(3, 'settings.set', values={'appearance': 'dark'})
+        request(4, 'app.close')
+        return True
+
+    desktop.set_settings({'beta_features': True, 'appearance': 'light'})
+    desktop.knowledge = SimpleNamespace(close=close_course, connected=False)
+    replies = []
+    desktop.output.connect(lambda frame: replies.append(frame) if 'id' in frame else None)
+    monkeypatch.setitem(desktop.routes, 'app.close', lambda: (desktop.values['appearance'], desktop.values['beta_features']))
+    request(1, 'settings.set', values={'beta_features': False})
+
+    assert [reply['id'] for reply in replies] == [1, 2, 3, 4]
+    assert 'error' in replies[1] and replies[2]['result']['appearance'] == 'dark'
+    assert replies[3]['result'] == ('dark', False)
+    saved = QSettings(desktop.prefs.fileName(), 1)
+    assert saved.value('appearance') == 'dark' and saved.value('beta_features') is False
+
+
+@pytest.mark.p1
 def test_api_requests_keep_desktop_responsive_and_publish_in_order(desktop, monkeypatch):
     started, release = Event(), Event()
     frames, worker_commands = [], []
@@ -1027,6 +1056,21 @@ def test_macos_whisper_only_offers_and_accepts_cpu(desktop, monkeypatch):
         desktop.set_settings({'backend': 'wlk-whisper', 'compute': 'mlx'})
     desktop.set_settings({'backend': 'wlk-whisper'})
     assert desktop.settings().asr_device == 'cpu'
+
+
+@pytest.mark.p1
+def test_saved_caption_search_preserves_spelling_and_time_order(desktop):
+    item = desktop.library.create('inbox', {}, '术语课')
+    rows = [Caption(1, 5, 10, 'Later', 'en', 'ＡＰＩ ２'),
+            Caption(9, 0, 5, 'API 2 earlier', 'en')]
+    desktop.library.save(item, rows, 'complete')
+    desktop.open_recording(item['id'])
+    assert [row['id'] for row in desktop.page()['rows']] == [9, 1]
+    for query in ('api 2', 'ＡＰＩ ２'):
+        result = desktop.search(query)
+        assert result['total'] == 2
+        assert [row['id'] for row in result['rows']] == [9, 1]
+        assert result['rows'][1]['translation'] == 'ＡＰＩ ２'
 
 
 @pytest.mark.p1

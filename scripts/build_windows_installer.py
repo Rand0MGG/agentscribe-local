@@ -6,21 +6,19 @@ unpinned wheels. Run on Windows x64 with Inno Setup 7 on PATH.
 """
 
 import argparse
-import hashlib
 import json
 import platform
 import shutil
 import subprocess
 import sys
 import tempfile
-import urllib.request
 import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from linguaflow import __version__
 from linguaflow.update_config import update_identity
-from scripts.packaging_common import obtain
+from scripts.packaging_common import digest, obtain
 from scripts.probe_package import run_probe
 from scripts.probe_packaged_launcher import probe
 
@@ -39,11 +37,6 @@ def prepare_compiler(downloads):
     if not compiler.is_file():
         raise RuntimeError('Inno Setup portable compiler was not prepared: ' + str(compiler))
     return compiler
-
-
-def digest(path):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def validate_payload(payload):
@@ -106,17 +99,7 @@ def build(payload, compiler, downloads, *, fetch=False):
     configuration = json.loads((ROOT / "packaging/updates.json").read_text(encoding="utf-8"))
     identity = update_identity(configuration, "windows-x64", __version__)
     item = configuration["targets"]["windows-x64"]
-    downloads.mkdir(parents=True, exist_ok=True)
-    archive = downloads / item["filename"]
-    if fetch and not archive.is_file():
-        part = archive.with_suffix(".zip.part")
-        with urllib.request.urlopen(item["url"], timeout=90) as response, part.open("wb") as output:
-            shutil.copyfileobj(response, output)
-        if digest(part) != item["sha256"]:
-            raise ValueError("WinSparkle 官方组件校验失败。")
-        part.replace(archive)
-    if not archive.is_file() or digest(archive) != item["sha256"]:
-        raise ValueError("缺少已校验的 WinSparkle，请使用 --fetch。")
+    archive = obtain(item, downloads, download=fetch)
     work = ROOT / ".work/packaging"
     dist = work / "dist"
     dist.mkdir(parents=True, exist_ok=True)

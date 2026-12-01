@@ -2,11 +2,7 @@
 import re
 from collections import Counter
 
-_FULLWIDTH_WORD = re.compile(r'[Ａ-Ｚａ-ｚ０-９＿]')
-
-
-def fold_width(text):
-    return _FULLWIDTH_WORD.sub(lambda match: chr(ord(match[0]) - 0xFEE0), text)
+from ..core import fold_width
 
 
 def tokens(text):

@@ -28,6 +28,11 @@ if ''' + repr(acknowledge) + ''':
 time.sleep(.25)
 ''', encoding='utf-8')
     healthy, register = Mock(), Mock()
+    sleep = time.sleep
+    def wait_for_handshake(seconds):
+        assert not healthy.called, 'Confirmed launchers should block on the process handle'
+        sleep(seconds)
+    monkeypatch.setattr(desktop_startup.time, 'sleep', wait_for_handshake)
     monkeypatch.setattr(update_recovery, 'mark_startup_healthy', healthy)
     monkeypatch.setattr(update_recovery, 'register_desktop_child', register)
     # Match the direct native Electron child, without Windows venv's redirector.

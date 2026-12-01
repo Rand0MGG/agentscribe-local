@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import stat
+import unicodedata
 from dataclasses import fields
 from datetime import datetime
 from pathlib import Path
@@ -218,9 +219,13 @@ class Library:
         if parent == self.root and name == self.trash_name:
             raise ValueError('“垃圾桶”用于保存最近删除，请使用其他文件夹名称。')
         candidate = parent / name
-        entries = {p.name.casefold(): p for p in parent.iterdir()}
+        # Compare canonical spellings without changing the user's displayed name.
+        def key(value):
+            return unicodedata.normalize('NFC', value).casefold()
+
+        entries = {key(p.name) for p in parent.iterdir() if p != source}
         number = 2
-        while candidate.name.casefold() in entries and entries[candidate.name.casefold()] != source:
+        while key(candidate.name) in entries:
             if not unique:
                 raise FileExistsError("此处已有同名文件或文件夹，请使用其他名称。")
             suffix = f" ({number})"

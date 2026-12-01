@@ -4,15 +4,146 @@ import json
 import subprocess
 import sys
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from linguaflow import windows_install_cleanup as cleanup
 from scripts import build_macos, build_windows_installer, packaging_common, probe_package
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.p1
+@pytest.mark.parametrize(('workflow', 'job', 'first_consumer'), [
+    ('checks', 'electron', 'npm --prefix dsh test'),
+    ('checks', 'tests', 'scripts/test_no_audio.py'),
+    ('checks', 'knowledge', 'npm run test:course-chat'),
+    ('checks', 'renderer', 'document_renderer()'),
+    ('build-installers', 'build', 'scripts/test_no_audio.py'),
+    ('prepare-release', 'build', 'scripts/test_no_audio.py'),
+    ('macos-preview', 'preview', 'scripts/test_no_audio.py'),
+])
+def test_workflow_prepares_frontend_before_running_tests(workflow, job, first_consumer):
+    path = ROOT / '.github/workflows' / f'{workflow}.yml'
+    steps = yaml.safe_load(path.read_text(encoding='utf-8'))['jobs'][job]['steps']
+    prepare, = [step for step in steps if step.get('uses', '').endswith('/prepare-package-frontend')]
+    python, = [step for step in steps if step.get('uses', '').startswith('actions/setup-python@')]
+    tests = next(step for step in steps if first_consumer in step.get('run', ''))
+    assert steps.index(python) < steps.index(prepare) < steps.index(tests)
+    if job == 'electron':
+        create_venv = next(step for step in steps if "venv.create('.venv'" in step.get('run', ''))
+        assert steps.index(create_venv) < steps.index(prepare)
+        assert 'python-path' not in prepare.get('with', {})
+    else:
+        assert prepare['with']['python-path'] == '${{ steps.' + python['id'] + '.outputs.python-path }}'
+    assert not any(step.get('uses', '').startswith('actions/setup-node@') or 'npm ci' in step.get('run', '')
+                   for step in steps)
+
+    action_dir = '.github/actions/prepare-package-frontend'
+    assert (ROOT / action_dir / 'action.yml').is_file()
+    if workflow in ('prepare-release', 'macos-preview'):
+        checkout, = [step for step in steps if step.get('uses', '').startswith('actions/checkout@')]
+        loader, = [step for step in steps if 'git archive' in step.get('run', '')]
+        assert checkout['with']['fetch-depth'] == 0
+        assert steps.index(checkout) < steps.index(loader) < steps.index(prepare)
+        assert loader['env']['WORKFLOW_SHA'] == '${{ github.sha }}'
+        assert f'$WORKFLOW_SHA:{action_dir}' in loader['run']
+        assert prepare['uses'] == './.work/prepare-package-frontend'
+    else:
+        assert prepare['uses'] == f'./{action_dir}'
+
+
+@pytest.mark.p1
+def test_fetch_repairs_corrupt_cache_and_reuses_verified_download(tmp_path):
+    source = tmp_path / 'source.zip'
+    source.write_bytes(b'verified archive')
+    cache = tmp_path / 'cache'
+    cache.mkdir()
+    target = cache / 'runtime.zip'
+    target.write_bytes(b'interrupted old archive')
+    item = dict(filename=target.name, sha256=packaging_common.digest(source), url=source.as_uri())
+    with pytest.raises(ValueError, match='--fetch'):
+        packaging_common.obtain(item, cache)
+    assert target.read_bytes() == b'interrupted old archive'
+    assert packaging_common.obtain(item, cache, download=True) == target
+    assert target.read_bytes() == source.read_bytes()
+    source.unlink()
+    assert packaging_common.obtain(item, cache, download=True) == target
+
+
+@pytest.mark.p0
+@pytest.mark.parametrize('failure', ['digest', 'interrupted'])
+def test_failed_download_preserves_previous_cache_and_cleans_staging(tmp_path, monkeypatch, failure):
+    cache = tmp_path / 'cache'
+    cache.mkdir()
+    target = cache / 'runtime.zip'
+    target.write_bytes(b'previous archive')
+    source = tmp_path / 'upstream'
+    source.write_bytes(b'original')
+    item = dict(filename=target.name, sha256=packaging_common.digest(source), url=source.as_uri())
+    source.write_bytes(b'unexpected archive')
+    if failure == 'interrupted':
+        def abort(reader, writer):
+            writer.write(reader.read(3))
+            raise OSError('interrupted')
+        monkeypatch.setattr(packaging_common.shutil, 'copyfileobj', abort)
+        with pytest.raises(OSError, match='interrupted'):
+            packaging_common.obtain(item, cache, download=True)
+    else:
+        with pytest.raises(ValueError, match='下载校验失败'):
+            packaging_common.obtain(item, cache, download=True)
+    assert target.read_bytes() == b'previous archive'
+    assert list(cache.iterdir()) == [target]
+
+
+@pytest.mark.p1
+def test_concurrent_fetches_verify_separate_files_before_publication(tmp_path, monkeypatch):
+    source = tmp_path / 'upstream'
+    source.write_bytes(b'verified archive')
+    cache = tmp_path / 'cache'
+    item = dict(filename='runtime.zip', sha256=packaging_common.digest(source), url=source.as_uri())
+    digest = packaging_common.digest
+    barrier = Barrier(2)
+    verified = []
+    def verify(path):
+        value = digest(path)
+        if path != cache / item['filename']:
+            verified.append(path)
+            barrier.wait(timeout=5)
+        return value
+    monkeypatch.setattr(packaging_common, 'digest', verify)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        requests = [workers.submit(packaging_common.obtain, item, cache, download=True) for _ in range(2)]
+        assert all(request.result() == cache / item['filename'] for request in requests)
+    assert len(set(verified)) == 2
+    assert list(cache.iterdir()) == [cache / item['filename']]
+    assert (cache / item['filename']).read_bytes() == source.read_bytes()
+
+
+@pytest.mark.p1
+@pytest.mark.parametrize('other_content', [b'verified archive', b'different archive'])
+def test_busy_cache_keeps_only_verified_concurrent_result(tmp_path, monkeypatch, other_content):
+    source = tmp_path / 'upstream'
+    source.write_bytes(b'verified archive')
+    cache = tmp_path / 'cache'
+    item = dict(filename='runtime.zip', sha256=packaging_common.digest(source), url=source.as_uri())
+    target = cache / item['filename']
+    def in_use(self, destination):
+        assert destination == target
+        target.write_bytes(other_content)
+        raise PermissionError('destination in use')
+    monkeypatch.setattr(Path, 'replace', in_use)
+    if other_content == source.read_bytes():
+        assert packaging_common.obtain(item, cache, download=True) == target
+    else:
+        with pytest.raises(PermissionError, match='in use'):
+            packaging_common.obtain(item, cache, download=True)
+    assert list(cache.iterdir()) == [target] and target.read_bytes() == other_content
 
 
 def tracked_source(root):
@@ -225,7 +356,8 @@ module.main()
 
 @pytest.mark.p0
 @pytest.mark.parametrize('failure', [False, True])
-def test_windows_sealer_probes_final_updater_payload_before_compilation(tmp_path, monkeypatch, failure):
+@pytest.mark.parametrize('refetch', [False, True])
+def test_windows_sealer_probes_final_updater_payload_before_compilation(tmp_path, monkeypatch, failure, refetch):
     builder = build_windows_installer
     payload = tmp_path / 'original'
     payload.mkdir()
@@ -238,10 +370,15 @@ def test_windows_sealer_probes_final_updater_payload_before_compilation(tmp_path
     (tmp_path / 'packaging/updates.json').write_text(json.dumps(configuration))
     downloads = tmp_path / 'downloads'
     downloads.mkdir()
-    with zipfile.ZipFile(downloads / 'sparkle.zip', 'w') as archive:
+    cached_zip = downloads / 'sparkle.zip'
+    with zipfile.ZipFile(cached_zip, 'w') as archive:
         archive.writestr('WinSparkle-0.9.4/x64/Release/WinSparkle.dll', b'fixture dll')
         archive.writestr('WinSparkle-0.9.4/COPYING', 'fixture license')
-    configuration['targets']['windows-x64']['sha256'] = builder.digest(downloads / 'sparkle.zip')
+    configuration['targets']['windows-x64']['sha256'] = builder.digest(cached_zip)
+    if refetch:
+        source = cached_zip.rename(tmp_path / 'original.zip')
+        configuration['targets']['windows-x64']['url'] = source.as_uri()
+        cached_zip.write_bytes(b'previous damaged download')
     (tmp_path / 'packaging/updates.json').write_text(json.dumps(configuration))
     calls = []
     monkeypatch.setattr(builder, 'ROOT', tmp_path)
@@ -262,11 +399,11 @@ def test_windows_sealer_probes_final_updater_payload_before_compilation(tmp_path
     monkeypatch.setattr(builder.subprocess, 'run', compile)
     if failure:
         with pytest.raises(RuntimeError, match='rejected'):
-            builder.build(payload, Path('fixture-iscc'), downloads)
+            builder.build(payload, Path('fixture-iscc'), downloads, fetch=refetch)
         assert calls == ['launcher', 'full']
         assert not list((tmp_path / '.work/packaging/dist').iterdir())
     else:
-        builder.build(payload, Path('fixture-iscc'), downloads)
+        builder.build(payload, Path('fixture-iscc'), downloads, fetch=refetch)
         assert calls == ['launcher', 'full', 'compiler']
 
 

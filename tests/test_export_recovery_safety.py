@@ -1,5 +1,6 @@
 """R36–R38: real queued exports and locks over synthetic recordings only."""
 import ctypes
+import errno
 import os
 import stat
 import subprocess
@@ -108,6 +109,178 @@ def test_queued_export_rejects_replaced_parent(desktop, tmp_path, recovery):
     assert not list((tmp_path / 'moved parent').iterdir())
     assert desktop.export_errors and desktop.recovery_receipt is None
     assert desktop.dirty and desktop.recording_lock.locked
+
+
+@pytest.mark.p0
+@pytest.mark.parametrize('recovery', [False, True])
+@pytest.mark.parametrize('change', ['created', 'edited', 'removed'])
+def test_queued_export_respects_intervening_user_change(desktop, tmp_path, recovery, change):
+    prepare(desktop)
+    target = tmp_path / 'result.txt'
+    if change != 'created':
+        target.write_text('selected version')
+    release = Event()
+    desktop.exporter.submit(lambda *_: release.wait(5), (100, 'waiting'), 0, {'state': 'export'}, [])
+    try:
+        desktop.export(str(target), format='txt', recovery=recovery)
+        if change == 'removed':
+            target.unlink()
+        else:
+            target.write_text('saved by user while export was queued')
+    finally:
+        release.set()
+        drain(desktop)
+    assert desktop.export_errors and desktop.recovery_receipt is None
+    assert desktop.dirty and desktop.recording_lock.locked
+    if change == 'removed':
+        assert not target.exists()
+    else:
+        assert target.read_text() == 'saved by user while export was queued'
+
+
+@pytest.mark.p1
+def test_same_destination_queue_accepts_previous_verified_export(desktop, tmp_path):
+    prepare(desktop)
+    target = tmp_path / 'result.txt'
+    release = Event()
+    desktop.exporter.submit(lambda *_: release.wait(5), (100, 'waiting'), 0, {'state': 'export'}, [])
+    try:
+        desktop.export(str(target), format='txt')
+        desktop.export(str(target), recovery=True)
+    finally:
+        release.set()
+        drain(desktop)
+    assert not desktop.export_errors and desktop._recovery_ready()
+    assert 'Preserved draft' in target.read_text('utf-8-sig')
+
+
+@pytest.mark.p0
+def test_export_refuses_physical_library_under_an_alias(desktop, tmp_path):
+    from linguaflow.library import Library
+    root = tmp_path / 'Café'
+    desktop.library = Library(root)
+    prepare(desktop)
+    aliases = (root.with_name('Cafe\u0301'), root.with_name('CAFÉ'))
+    alias = next((p for p in aliases if p.exists() and root.samefile(p)), None)
+    if alias is None:
+        pytest.skip('This volume distinguishes both case and Unicode spelling')
+    folder = root / '材料'
+    folder.mkdir()
+    with pytest.raises(ValueError, match='录音库之外'):
+        desktop.export(str(alias / folder.name / 'result.txt'), format='txt')
+    assert not list(folder.iterdir())
+
+
+@pytest.mark.p1
+@pytest.mark.parametrize('alias', ['CAFÉ.txt', 'Cafe\u0301.txt'])
+def test_queue_uses_filesystem_alias_semantics(desktop, tmp_path, alias):
+    prepare(desktop)
+    first, second = tmp_path / 'Café.txt', tmp_path / alias
+    release = Event()
+    desktop.exporter.submit(lambda *_: release.wait(5), (100, 'waiting'), 0, {'state': 'export'}, [])
+    try:
+        desktop.export(str(first), format='txt')
+        desktop.export(str(second), recovery=True)
+    finally:
+        release.set()
+        drain(desktop)
+    assert not desktop.export_errors and desktop._recovery_ready()
+    assert 'Preserved draft' in second.read_text('utf-8-sig')
+    if not first.samefile(second):
+        assert 'Preserved draft' not in first.read_text('utf-8-sig')
+
+
+@pytest.mark.p1
+def test_plain_export_invalidates_replaced_recovery_only(desktop, tmp_path):
+    prepare(desktop)
+    backup = tmp_path / 'Café.txt'
+    desktop.export(str(backup), recovery=True)
+    drain(desktop)
+    desktop.export(str(tmp_path / 'other.txt'), format='txt')
+    drain(desktop)
+    assert desktop._recovery_ready()
+    alias = backup.with_name('Cafe\u0301.txt')
+    target = alias if alias.exists() and alias.samefile(backup) else backup
+    desktop.export(str(target), format='txt')
+    drain(desktop)
+    assert not desktop.export_errors and 'Preserved draft' not in backup.read_text('utf-8-sig')
+    assert desktop.recovery_receipt is None and not desktop._recovery_ready()
+    assert desktop.dirty and desktop.recording_lock.locked
+
+
+@pytest.mark.p0
+def test_receipt_read_failure_restores_displaced_file(tmp_path, monkeypatch):
+    target = tmp_path / 'backup.txt'
+    target.write_bytes(b'previous backup')
+    original = target.stat()
+    def unreadable(directory, name):
+        assert name == target.name and directory.stat(name).st_ino != original.st_ino
+        raise OSError('receipt read failed')
+    monkeypatch.setattr(recording_export, 'file_digest', unreadable)
+    with pytest.raises(OSError, match='receipt read failed'):
+        recording_export._write_text(target, 'new backup')
+    assert target.stat().st_ino == original.st_ino and target.read_bytes() == b'previous backup'
+    assert list(tmp_path.iterdir()) == [target]
+
+
+@pytest.mark.p0
+@pytest.mark.parametrize('read_failure', [True, False])
+def test_receipt_failure_keeps_subsequent_save_and_reports_previous_file(tmp_path, monkeypatch, read_failure):
+    target = tmp_path / 'backup.txt'
+    target.write_bytes(b'previous backup')
+    check = recording_export.check_export
+    def another_save(path, receipt, **options):
+        version = check(path, receipt, **options)
+        target.write_bytes(b'a subsequent edit during verification')
+        if read_failure:
+            raise OSError('receipt read failed')
+        return version
+    monkeypatch.setattr(recording_export, 'check_export', another_save)
+    with pytest.raises(OSError, match='保留项') as error:
+        recording_export._write_text(target, 'provisional backup')
+    previous, = [entry for entry in tmp_path.iterdir() if entry != target]
+    assert str(previous) in str(error.value) and previous.read_bytes() == b'previous backup'
+    assert target.read_bytes() == b'a subsequent edit during verification'
+
+
+@pytest.mark.p0
+@pytest.mark.skipif(os.name != 'nt', reason='Windows handle-based no-replace recovery')
+def test_windows_restore_preserves_file_created_during_recovery(tmp_path, monkeypatch):
+    target = tmp_path / 'result.txt'
+    target.write_bytes(b'previous export')
+    rename = Directory._rename_handle_exclusive
+    def save_after_provisional_move(directory, name, fd):
+        rename(directory, name, fd)
+        if name.startswith('.agentscribe-write-'):
+            with target.open('xb') as new_file:
+                new_file.write(b'new user file')
+    def unreadable(*_args):
+        raise OSError('receipt read failed')
+    monkeypatch.setattr(Directory, '_rename_handle_exclusive', save_after_provisional_move)
+    monkeypatch.setattr(recording_export, 'file_digest', unreadable)
+    with pytest.raises(OSError, match='保留项') as error:
+        recording_export._write_text(target, 'new export')
+    previous, = tmp_path.glob('.agentscribe-previous-*.tmp')
+    assert str(previous) in str(error.value) and previous.read_bytes() == b'previous export'
+    assert target.read_bytes() == b'new user file'
+
+
+@pytest.mark.p0
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX filesystems with no exchange support')
+def test_unsupported_exchange_keeps_old_file_and_allows_new_name(tmp_path, monkeypatch):
+    original = Directory._rename_with_flags
+    def no_exchange(directory, source, target, flags):
+        if flags == 2:
+            raise OSError(errno.ENOTSUP, 'unsupported exchange')
+        return original(directory, source, target, flags)
+    monkeypatch.setattr(Directory, '_rename_with_flags', no_exchange)
+    target = tmp_path / 'backup.txt'
+    target.write_bytes(b'previous backup')
+    with pytest.raises(OSError, match='新文件名'):
+        recording_export._write_text(target, 'new backup')
+    assert target.read_bytes() == b'previous backup' and list(tmp_path.iterdir()) == [target]
+    fresh = tmp_path / 'another.txt'
+    recording_export.check_export(fresh, recording_export._write_text(fresh, 'new backup'))
 
 
 @pytest.mark.p0
@@ -228,9 +401,8 @@ def test_publication_boundary_substitution_cannot_authorize_recovery_close(deskt
     with pytest.raises(ValueError, match='内容已变化'):
         desktop.close_recovered()
     assert desktop.dirty and desktop.recording_lock.locked
-    if os.name == 'nt':
-        assert target.read_bytes() == b'previous backup'
-    else:
+    assert target.read_bytes() == b'previous backup'
+    if os.name != 'nt':
         assert b'Preserved draft' in (tmp_path / 'owned-preserved.tmp').read_bytes()
 
 

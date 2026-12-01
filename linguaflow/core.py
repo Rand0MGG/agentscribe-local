@@ -1,5 +1,6 @@
 """Session settings, captions and subtitle export (independent of Qt/models)."""
 
+import re
 from dataclasses import dataclass, field
 
 from .translation_config import DEFAULT_CONTEXT_AFTER, DEFAULT_CONTEXT_BEFORE, DEFAULT_INITIAL_CONTEXT_BEFORE
@@ -72,6 +73,14 @@ class Caption:
     asr_final: bool | None = None
     boundary_final: bool | None = None
     segmentation_revision: int = 0
+
+
+_FULLWIDTH_WORD = re.compile(r'[Ａ-Ｚａ-ｚ０-９＿]')
+
+
+def fold_width(text):
+    """Fold fullwidth Latin words and digits without moving source offsets."""
+    return _FULLWIDTH_WORD.sub(lambda match: chr(ord(match[0]) - 0xFEE0), text)
 
 
 def source_is_final(caption):

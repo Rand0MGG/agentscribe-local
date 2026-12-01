@@ -41,7 +41,6 @@ def run_desktop(command, *, cwd, env):
             received = bytearray()
             expected = (token + '\n').encode('ascii')
             pending_since = 0.
-            confirmed = False
             try:
                 register_desktop_child(child.pid)
                 while child.poll() is None:
@@ -70,12 +69,13 @@ def run_desktop(command, *, cwd, env):
                                                        or time.monotonic() - pending_since > 2):
                                 pending.close()
                                 pending = None
-                    if channel is not None and not confirmed and ready.is_file():
+                    if channel is not None and ready.is_file():
                         value = json.loads(ready.read_text(encoding='utf-8'))
                         if value != {'token': token, 'parent': child.pid}:
                             raise ValueError('桌面启动确认不属于当前应用。')
                         mark_startup_healthy()
-                        confirmed = True
+                        # Keep the lifetime socket open while the OS waits for Electron.
+                        return child.wait()
                     time.sleep(.05)
                 return child.returncode
             finally:

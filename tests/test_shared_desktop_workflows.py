@@ -107,6 +107,8 @@ def test_locate_checks_owner_and_generation_before_seeking(desktop):
     assert seek.call_count == 1
     with pytest.raises(ValueError, match='录音结束'):
         desktop.locate(identifier=desktop.item['id'], generation=desktop.generation, seconds=10)
+    with pytest.raises(ValueError, match='录音结束'):
+        desktop.locate(**params, seconds=10)
     desktop.state = RecordingState.IDLE
     desktop.player = None
 

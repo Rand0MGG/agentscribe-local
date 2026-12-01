@@ -48,7 +48,7 @@ h2 { font-size:21px; font-weight:600; margin:0 0 8px; }
 .workspace-rail .button[aria-current=page]::before { content:''; position:absolute; inset-inline-start:-5px; width:3px; height:16px; border-radius:2px; background:currentColor; }
 .titlebar:has(.workspace-recording-status) { align-items:center; padding-block:0; }
 .workspace-recording-status { display:flex; align-items:center; gap:8px; -webkit-app-region:no-drag; }
-.workspace-recording-status .button { display:grid; place-items:center; width:26px; min-height:26px; height:26px; padding:0; }
+.titlebar .workspace-recording-status .button { display:grid; place-items:center; width:26px; min-height:26px; height:26px; padding:0; }
 .workspace-recording-status .button svg { width:16px; height:16px; }
 .conversation-welcome { flex:1; display:grid; align-content:center; justify-items:center; text-align:center; padding:24px; }
 .conversation-welcome p { color:var(--muted); margin:4px 0 20px; }

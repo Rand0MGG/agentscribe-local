@@ -621,6 +621,11 @@
       "seconds": {
         "type": "number"
       },
+      "caption_id": {
+        "type": "number",
+        "optional": true,
+        "nullable": true
+      },
       "identifier": {
         "type": "string"
       },

@@ -20,7 +20,7 @@ from uuid import uuid4
 from . import diagnostic_log as diag
 from .api_connections import APIConnections
 from .application_lifecycle import Activity, ShutdownWorkflow
-from .core import LANGUAGES, Settings, translation_status
+from .core import LANGUAGES, Settings, fold_width, translation_status
 from .desktop_knowledge import DesktopKnowledge
 from .desktop_library import DesktopLibrary
 from .desktop_models import DesktopModels
@@ -46,7 +46,7 @@ from .model_options import (
 )
 from .preferences import read_audio_device, read_preferences, validated_preferences, write_preferences
 from .preparation_workflow import PreparationWorkflow
-from .recording_save import RecordingSaver
+from .recording_export import ExportQueue
 from .recording_state import RecordingState
 from .recording_workflow import (
     RecordingWorkflow,
@@ -197,6 +197,7 @@ class DesktopService(DesktopModels, DesktopLibrary, DesktopKnowledge, Owner):
         self.model_refresh.timeout.connect(self._refresh_models)
         self.tasks = {}
         self.task_callbacks = {}
+        self.settings_requests = deque()
         self.api_connections = APIConnections()
         self.api_queue = deque()
         self.runtime = None
@@ -219,10 +220,8 @@ class DesktopService(DesktopModels, DesktopLibrary, DesktopKnowledge, Owner):
         self.recording.saved.connect(self._saved)
         self.recording.lock_released.connect(self._after_lock_released)
         self.saver.idle.connect(self._continue_close)
-        self.exporter = RecordingSaver(self)
-        self.export_sequence = 0
+        self.exporter = ExportQueue(self)
         self.export_errors = []
-        self.recovery_receipt = None
         from .knowledge.lifecycle import KnowledgeState
         self.knowledge_state = KnowledgeState()
         self.knowledge_view = self.knowledge_state.view
@@ -265,6 +264,19 @@ class DesktopService(DesktopModels, DesktopLibrary, DesktopKnowledge, Owner):
         self.output.emit({'event': event, 'data': data})
 
     def dispatch(self, request):
+        method = request.get('method') if isinstance(request, dict) else None
+        if method == 'settings.set' or (method == 'app.close' and self.settings_requests):
+            # Disabling Beta pumps IPC while closing its course worker. A second patch
+            # must see the committed preferences, and close must wait for earlier patches.
+            self.settings_requests.append(request)
+            if len(self.settings_requests) == 1:
+                while self.settings_requests:
+                    self._dispatch(self.settings_requests[0])
+                    self.settings_requests.popleft()
+            return
+        self._dispatch(request)
+
+    def _dispatch(self, request):
         identifier = request.get('id') if isinstance(request, dict) else None
         try:
             if not isinstance(identifier, int) or isinstance(identifier, bool) or identifier < 0:
@@ -434,11 +446,11 @@ class DesktopService(DesktopModels, DesktopLibrary, DesktopKnowledge, Owner):
     def search(self, query, start=0):
         if not isinstance(query, str) or len(query) > 1024 or type(start) is not int or start < 0:
             raise ValueError('无效的搜索条件。')
-        query = query.strip().casefold()
+        query = fold_width(query.strip()).casefold()
         rows, total = [], 0
         for key in self.captions.ordered_ids:
             caption = self.captions[key]
-            if query and query not in (caption.source + '\n' + caption.translation).casefold():
+            if query and query not in fold_width(caption.source + '\n' + caption.translation).casefold():
                 continue
             if start <= total < start + 100:
                 rows.append(caption_value(caption))
@@ -844,9 +856,10 @@ class DesktopService(DesktopModels, DesktopLibrary, DesktopKnowledge, Owner):
     def locate(self, identifier, generation, caption_id=None, seconds=None):
         if type(generation) is not int or generation != self.generation:
             raise ValueError('录音内容已变化，请重新查找。')
+        course_reference = seconds is not None
         seconds = locate_seconds(self.item, self.captions, identifier, caption_id=caption_id, seconds=seconds)
         if self.state.active or self.session:
-            if caption_id is None:
+            if course_reference:
                 raise ValueError('录音结束后可定位课堂来源。')
             # Searching live captions remains available, without seeking or
             # changing the future replay position of an active recording.

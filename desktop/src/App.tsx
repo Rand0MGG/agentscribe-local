@@ -7,7 +7,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Tooltip } from 'radix-ui';
 import { ActionMenu, Button, Choice, ConfirmDialog, ControlPopover, EditDialog, Icon, IconMenu, InlineTitle, Modal, Tip, Toggle, type MenuAction } from './components';
 import { CaptionSearch } from './CaptionSearch';
-import { Captions } from './Captions';
+import { Captions, macCaptionShortcut } from './Captions';
 import { SettingsPage, progressText, prepareRecommended } from './Settings';
 import { Playback } from './Playback';
 import { LevelMeter, RecordingIsland } from './RecordingIsland';
@@ -23,7 +23,7 @@ function applyCaption(page: Page, change: EventData['caption'], following: boole
   const atTail = following && page.start + page.rows.length === page.total;
   let rows = page.rows.filter(row => row.id !== change.caption.id);
   if (change.caption.source && (atTail || rows.length !== page.rows.length)) rows.push(change.caption);
-  rows.sort((a, b) => a.id - b.id);
+  rows.sort((a, b) => a.start - b.start || a.id - b.id);
   if (live && rows.length > 200) rows = rows.slice(-200);
   return {...page, rows, revision:change.revision, total:change.total,
     start:atTail ? Math.max(0, change.total - rows.length) : page.start};
@@ -44,7 +44,7 @@ export function App() {
   const [playback, setPlayback] = useState<{ position: number; duration: number; state: string; caption_id: number | null }>({ position: 0, duration: 0, state: 'StoppedState', caption_id: null }), [volume, setVolume] = useState(100);
   const scrubbing = useRef(false);
   const [deleted, setDeleted] = useState<DeletedItem[] | null>(null), [moving, setMoving] = useState<Item | null>(null), [moveTo, setMoveTo] = useState('');
-  const [searchOpen, setSearchOpen] = useState(false), [locate, setLocate] = useState<number | null>(null);
+  const [searchOpen, setSearchOpen] = useState(false), [location, setLocation] = useState<{ id: number } | null>(null);
   const [diagnostics, setDiagnostics] = useState<string[]>([]), [showDiagnostics, setShowDiagnostics] = useState(false);
   const [loadingModel, setLoadingModel] = useState(false), [loadingHidden, setLoadingHidden] = useState(false), [preparationHidden, setPreparationHidden] = useState(false);
   const modelLoading = data?.state.capture?.model_loading ?? loadingModel;
@@ -53,7 +53,7 @@ export function App() {
   const [folder, setFolder] = useState('');
   const [audioBusy, setAudioBusy] = useState(false), [audioMessage, setAudioMessage] = useState('');
   const dataRef = useRef(data), tail = useRef(true), commands = useRef(new Set<string>());
-  const stateGeneration = useRef(0);
+  const stateGeneration = useRef(0), locateTicket = useRef(0);
   const pendingPage = useRef<EventData['caption'][] | null>(null);
   const [seekRevision, setSeekRevision] = useState(0);
   const [updatesBusy, setUpdatesBusy] = useState(false);
@@ -84,8 +84,9 @@ export function App() {
   }
   function showCaptionLocation({ page, identifier }: EventData['caption-location']) {
     if (page.generation !== stateGeneration.current) return;
+    locateTicket.current++;
     setFollowing(false); setWorkspace('recording'); setSettingsOpen(false);
-    setPage(page); setLocate(identifier);
+    setPage(page); setLocation(identifier === null ? null : { id: identifier }); setSearchOpen(false);
   }
   function chooseWorkspace(view: WorkspaceView) {
     setWorkspace(view); setSettingsOpen(false);
@@ -103,7 +104,7 @@ export function App() {
       const page = changes.reduce((current, change) => change.revision > result.revision
         ? applyCaption(current, change, following, true) : current, result);
       tail.current = following;
-      setLocate(null);
+      setLocation(null);
       setPage(page);
       return true;
     } catch (e) {
@@ -120,7 +121,7 @@ export function App() {
       if (event === 'state') {
         if (stateGeneration.current !== value.generation) {
           stateGeneration.current = value.generation;
-          setFollowing(true); setLocate(null); setPage({ ...emptyPage, generation: value.generation });
+          setFollowing(true); setLocation(null); setPage({ ...emptyPage, generation: value.generation });
           setPlayback({ position: 0, duration: value.playback?.duration || 0, state: 'StoppedState', caption_id: null }); setVolume(value.playback?.volume ?? 100); setSeconds(0);
         }
         if (value.state === 'IDLE' && value.has_audio && value.playback) { const duration = value.playback.duration; setPlayback(old => ({ ...old, duration })); }
@@ -172,7 +173,7 @@ export function App() {
       if (event === 'clock') setSeconds(value.seconds);
       if (event === 'level') setLevel(value);
       if (event === 'playback') {
-        if (value.seek) { setFollowing(true); setLocate(null); setSeekRevision(old => old + 1); }
+        if (value.seek) { setFollowing(true); setLocation(null); setSeekRevision(old => old + 1); }
         setPlayback(old => ({ ...old, ...value, ...(scrubbing.current ? { position: old.position, caption_id: old.caption_id } : {}) }));
       }
     });
@@ -188,6 +189,19 @@ export function App() {
     return () => { live = false; unsubscribe?.(); };
   }, []);
   useEffect(() => { if (data) request('frontend.ready').catch(e => setNotice({ text: e.message, error: true })); }, [!!data]);
+  const canSearch = !!data?.state.item && !settingsOpen && workspace === 'recording';
+  useEffect(() => {
+    if (bridge?.platform !== 'darwin' || !canSearch || searchOpen) return;
+    function findCaptions(event: KeyboardEvent) {
+      if (event.defaultPrevented || macCaptionShortcut(event) !== 'Find'
+        || document.querySelector('[role="dialog"],[role="alertdialog"],.popup')
+        || (event.target instanceof HTMLElement && (event.target.isContentEditable || event.target.closest('input,textarea,select')))) return;
+      event.preventDefault();
+      setSearchOpen(true);
+    }
+    document.addEventListener('keydown', findCaptions);
+    return () => document.removeEventListener('keydown', findCaptions);
+  }, [canSearch, searchOpen]);
   useEffect(() => {
     document.documentElement.dataset.theme = appearance;
     document.documentElement.dataset.reducedMotion = String(!!data?.settings.reduce_motion);
@@ -208,7 +222,9 @@ export function App() {
     && row.boundary_final !== false && row.source.trim() && (!state.preview || state.preview.keep_ids.includes(row.id)));
   const blocked = active || busy || state.saving || state.dirty || state.closing || state.migrating || !!state.update_fenced;
   const languages = data.options.languages.map(row => ({ value: row[0], label: row[0] }));
-  const setSettings = (values: Settings) => { perform('settings.set', { values }); };
+  const setSettings = (values: Settings) => {
+    request('settings.set', { values }).catch(error => setNotice({ text: error.message, error: true }));
+  };
   const sourceAvailable = !!data.device && data.devices.some(row => row.id === data.device![0] && row.loopback === data.device![1]);
   const open = async (item: Item) => {
     if (blocked) return false;
@@ -288,7 +304,7 @@ export function App() {
             ...(state.item ? actions(state.item) : []),
           ]} />
         </div></header>
-        <Captions seekRevision={seekRevision} visible={workbenchVisible} interaction={data.interaction} page={page} state={state} position={playback.state === 'StoppedState' && playback.position === 0 ? -1 : playback.position} onPage={loadPage} onSeek={milliseconds => perform('playback.seek', { milliseconds, play: true })} locate={locate} onFollow={setFollowing} summary={state.draft ? <div className="pending-summary"><h2>准备开始录音</h2><p>点击下方开始按钮，即可聆听。</p><p>音频来源 · {data.devices.find(row => row.id === data.device?.[0] && row.loopback === data.device?.[1])?.name || '请选择音频来源'}</p><p>语言 · {String(data.settings.source)}{data.settings.translate ? ` → ${data.settings.target}` : ' · 仅识别原文'}</p><p>保存到 · {data.library.folders.find(row => row.id === state.draft?.folder)?.name}</p><small>下方图标调整设置 · 顶部标题修改名称</small></div> : undefined} />
+        <Captions seekRevision={seekRevision} visible={workbenchVisible} interaction={data.interaction} page={page} state={state} position={playback.state === 'StoppedState' && playback.position === 0 ? -1 : playback.position} onPage={loadPage} onSeek={milliseconds => perform('playback.seek', { milliseconds, play: true })} location={location} onFollow={setFollowing} summary={state.draft ? <div className="pending-summary"><h2>准备开始录音</h2><p>点击下方开始按钮，即可聆听。</p><p>音频来源 · {data.devices.find(row => row.id === data.device?.[0] && row.loopback === data.device?.[1])?.name || '请选择音频来源'}</p><p>语言 · {String(data.settings.source)}{data.settings.translate ? ` → ${data.settings.target}` : ' · 仅识别原文'}</p><p>保存到 · {data.library.folders.find(row => row.id === state.draft?.folder)?.name}</p><small>下方图标调整设置 · 顶部标题修改名称</small></div> : undefined} />
         {showDiagnostics && <pre className="diagnostics" aria-label="诊断记录">{diagnostics.join('\n') || '暂无运行记录'}</pre>}
         <Transport active={active} playback={!active && state.has_audio}>{geometry => <>
           {!active && state.has_audio && <Playback maxVolume={state.playback?.supports_gain === false ? 100 : 300} geometry={geometry} position={playback.position} duration={playback.duration} playing={playback.state === 'PlayingState'} disabled={data.no_audio || busy} volume={volume}
@@ -310,9 +326,14 @@ export function App() {
       </main><ConversationPane key={state.item?.id ?? 'draft'} visible={visibleWorkspace === 'chat'} item={state.item}
         enabled={!!data.settings.beta_features} pendingRecording={active || state.saving || state.dirty || !!state.save_error}
         onSettings={() => { setSettingsCategory('常规'); setSettingsOpen(true); }} onWorkbench={() => chooseWorkspace('recording')}
-        onSeek={async (seconds, identifier) => {
-          const result = await perform('captions.locate', { seconds, identifier, generation: state.generation });
-          if (result) showCaptionLocation(result);
+        onSeek={async source => {
+          const ticket = ++locateTicket.current;
+          try {
+            const result = await request('captions.locate', { ...source, generation: state.generation });
+            if (ticket === locateTicket.current) showCaptionLocation(result);
+          } catch (error) {
+            if (ticket === locateTicket.current && state.generation === stateGeneration.current) setNotice({text: (error as Error).message, error: true});
+          }
         }} />
         </div>
       </div>
@@ -334,11 +355,7 @@ export function App() {
     {deleted && <Deleted rows={deleted} disabled={blocked} onChange={setDeleted} onClose={() => setDeleted(null)} />}
     {updateNotes && <Modal title={'更新到 ' + (updateEvent?.version || '')} description="更新保留录音、模型与设置。录音中可以下载，结束并保存后才能安装。" open onClose={() => { setUpdateNotes(false); perform('updates.action', { action: 'cancel' }); }} actions={<><Button onClick={() => { setUpdateNotes(false); perform('updates.action', { action: 'cancel' }); }}>稍后</Button><Button variant="primary" onClick={() => { setUpdateNotes(false); perform('updates.action', { action: 'download' }); }}>下载更新</Button></>}><p>{String(updateEvent?.notes || '此版本未提供更新说明。').replace(/<[^>]+>/g, '')}</p></Modal>}
     {searchOpen && state.item && <CaptionSearch key={state.generation} identifier={state.item.id} generation={state.generation}
-      onClose={() => setSearchOpen(false)} onLocate={(result, id) => {
-        if (result.generation !== dataRef.current?.state.generation) return;
-        setFollowing(false);
-        setPage(result); setLocate(id); setSearchOpen(false);
-      }} />}
+      onClose={() => setSearchOpen(false)} onLocate={(page, identifier) => showCaptionLocation({ page, identifier })} />}
 
   </div></Tooltip.Provider>;
 }

@@ -2,11 +2,20 @@ import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 're
 import { CaptionText, captionLanguage } from './CaptionText';
 import { projectCaptionRows } from './captionPreview';
 import { Button, Tip } from './components';
-import { clock, type Page, type State, type Caption, type Interaction } from './types';
+import { bridge, clock, type Page, type State, type Caption, type Interaction } from './types';
 
-export function Captions({ seekRevision = 0, visible = true, page, state, position, onPage, onSeek, locate, onFollow, summary, interaction = { doubleClickInterval: 500, dragDistance: 10 } }: {
+/** Recognize Mac document shortcuts in caption views without consuming text editing keys. */
+export function macCaptionShortcut(event: KeyboardEvent) {
+  if (bridge?.platform !== 'darwin' || !event.metaKey || event.ctrlKey || event.altKey || event.shiftKey
+    || event.isComposing || event.keyCode === 229) return;
+  if (event.key === 'ArrowUp') return 'Home';
+  if (event.key === 'ArrowDown') return 'End';
+  if (event.key.toLowerCase() === 'f') return 'Find';
+}
+
+export function Captions({ seekRevision = 0, visible = true, page, state, position, onPage, onSeek, location, onFollow, summary, interaction = { doubleClickInterval: 500, dragDistance: 10 } }: {
   seekRevision?: number; visible?: boolean; page: Page; state: State; position: number; onPage: (start?: number) => Promise<boolean>;
-  onSeek: (milliseconds: number) => void; locate: number | null;
+  onSeek: (milliseconds: number) => void; location: { id: number } | null;
   onFollow: (value: boolean) => void;
   summary?: ReactNode; interaction?: Interaction;
 }) {
@@ -27,7 +36,7 @@ export function Captions({ seekRevision = 0, visible = true, page, state, positi
   const atTail = page.start + rows.length === page.total;
   const projection = projectCaptionRows(rows, state.preview);
   const playable = projection.views.filter(row => !row.hidden).map(row => row.caption.id);
-  const keyboardCaption = [focusedCaption, locate, playing, playable[0]].find(id => id != null && playable.includes(id));
+  const keyboardCaption = [focusedCaption, location?.id, playing, playable[0]].find(id => id != null && playable.includes(id));
   const extra = projection.extra.filter(row => !state.preview?.rows
     || row.index >= page.start && row.index < page.start + Math.max(200, rows.length));
   const animate = active && !state.preview;
@@ -166,12 +175,12 @@ export function Captions({ seekRevision = 0, visible = true, page, state, positi
     return () => { observer.disconnect(); cancelAnimationFrame(frame.current); cancelAnimationFrame(followFrame.current); followFrame.current = 0; clearTimeout(clickTimer.current); };
   }, []);
   useEffect(() => {
-    if (locate === null || !container.current) return;
+    if (!location || !container.current) return;
     humanScroll.current = false;
     stopFollowing();
-    container.current.querySelector(`[data-caption="${locate}"]`)?.scrollIntoView({ block: 'center' });
+    container.current.querySelector(`[data-caption="${location.id}"]`)?.scrollIntoView({ block: 'center' });
     remember(); updateReturnIndicator();
-  }, [locate, page.start]);
+  }, [location]);
   function activate(event: React.MouseEvent, row: Caption) {
     const down = pointer.current;
     pointer.current = null;
@@ -194,13 +203,15 @@ export function Captions({ seekRevision = 0, visible = true, page, state, positi
     onWheel={event => { const area = container.current; if (area && ((event.deltaY < 0 && area.scrollTop > 0) || (event.deltaY > 0 && area.scrollTop + area.clientHeight < area.scrollHeight))) { humanScroll.current = true; stopFollowing(); } }}
     onTouchMove={() => { humanScroll.current = true; stopFollowing(); }}
     onKeyDown={event => {
-      if (!['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(event.key)) return;
+      const shortcut = macCaptionShortcut(event.nativeEvent);
+      const key = shortcut ?? event.key;
+      if (!['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(key)) return;
       humanScroll.current = true;
-      if (event.target === event.currentTarget && !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey
-          && (event.key === 'Home' || event.key === 'End')) {
+      if (event.target === event.currentTarget && (key === 'Home' || key === 'End')
+          && (shortcut || !(event.shiftKey || event.altKey || event.metaKey || event.ctrlKey))) {
         event.preventDefault();
-        event.currentTarget.scrollTop = event.key === 'Home' ? 0 : event.currentTarget.scrollHeight;
-        if (event.key === 'End' && resumeAtTail()) return;
+        event.currentTarget.scrollTop = key === 'Home' ? 0 : event.currentTarget.scrollHeight;
+        if (key === 'End' && resumeAtTail()) return;
       }
       stopFollowing();
     }}
@@ -212,18 +223,18 @@ export function Captions({ seekRevision = 0, visible = true, page, state, positi
     <div className="caption-body" ref={body}>
       {active && page.start > 0 && <Button variant="quiet" onClick={() => { humanScroll.current = false; stopFollowing(); onPage(Math.max(0, page.start - 200)); }}>较早的字幕</Button>}
       {!rows.length && !state.preview && (summary || <div className="empty"><div>{active ? state.failure || state.capture?.waiting || (state.state === 'PAUSED' ? '已暂停聆听' : state.status) : '无内容'}</div></div>)}
-      {projection.views.map(({caption: row, hidden, drafting}) => <article key={row.id} data-caption={row.id} hidden={hidden} className={`caption ${playing === row.id && !active ? 'playing' : ''} ${locate === row.id ? 'located' : ''}`}>
+      {projection.views.map(({caption: row, hidden, drafting}) => <article key={row.id} data-caption={row.id} hidden={hidden} className={`caption ${playing === row.id && !active ? 'playing' : ''} ${location?.id === row.id ? 'located' : ''}`}>
         <div className="timestamp">{clock(row.start).slice(row.start >= 3600 ? 0 : 3)}{drafting ? ' · 实时原文' : row.final ? ' · 已定稿' : ' · 优化中'}
           {!active && state.has_audio && <button className="caption-seek" aria-label={`回听此句（${clock(row.start)}）`} tabIndex={keyboardCaption === row.id ? 0 : -1}
             onFocus={() => { setFocusedCaption(row.id); stopFollowing(); }}
             onClick={() => { clearTimeout(clickTimer.current); onSeek(row.start * 1000); }}
             onKeyDown={event => {
+              const key = macCaptionShortcut(event.nativeEvent) ?? event.key;
+              if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(key)) return;
+              event.preventDefault(); event.stopPropagation();
               const index = playable.indexOf(row.id);
-              const next = event.key === 'ArrowDown' ? playable[index + 1] : event.key === 'ArrowUp' ? playable[index - 1] : event.key === 'Home' ? playable[0] : event.key === 'End' ? playable.at(-1) : undefined;
-              if (['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) {
-                event.preventDefault(); event.stopPropagation();
-                if (next != null) container.current?.querySelector<HTMLButtonElement>(`[data-caption="${next}"] .caption-seek`)?.focus();
-              }
+              const next = { ArrowUp: playable[index - 1], ArrowDown: playable[index + 1], Home: playable[0], End: playable.at(-1) }[key];
+              if (next != null) container.current?.querySelector<HTMLButtonElement>(`[data-caption="${next}"] .caption-seek`)?.focus();
             }}>回听此句</button>}
         </div>
         <p lang={captionLanguage(row.language, state.caption_languages?.source)} className={`source ${!row.final ? 'draft' : ''}`} onMouseDown={event => { pointer.current = { x: event.clientX, y: event.clientY, at: event.timeStamp, button: event.button }; }}

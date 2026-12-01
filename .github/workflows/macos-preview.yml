@@ -55,16 +55,17 @@ jobs:
           assert release['draft'], 'Only an existing unpublished draft may be prepared'
           assert release['target_commitish'] == subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
           PY
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: '24'
-          cache: npm
-          cache-dependency-path: desktop/package-lock.json
-      - name: Prepare locked Electron frontend
-        working-directory: desktop
+      # The selected preview tag can predate the shared frontend action.
+      - name: Load frontend preparation from the workflow revision
+        shell: bash
         env:
-          AGENTSCRIBE_DESKTOP_PYTHON: ${{ steps.python.outputs.python-path }}
-        run: npm ci && npx install-electron --no && npm run build
+          WORKFLOW_SHA: ${{ github.sha }}
+        run: |
+          mkdir -p .work/prepare-package-frontend
+          git archive "$WORKFLOW_SHA:.github/actions/prepare-package-frontend" | tar -x -C .work/prepare-package-frontend
+      - uses: ./.work/prepare-package-frontend
+        with:
+          python-path: ${{ steps.python.outputs.python-path }}
       - name: Install tools and verify source
         run: |
           python -m pip install -e ".[dev]" 'zstandard==0.25.0'

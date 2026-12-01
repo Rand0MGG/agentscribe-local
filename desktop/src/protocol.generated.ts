@@ -55,7 +55,7 @@ export type RequestParams = {
   'overlay.resize': { width: number; height: number };
   'overlay.close': Record<string, never>;
   'knowledge.dismiss': Record<string, never>;
-  'knowledge.locate': { seconds: number; identifier: string; generation: number };
+  'knowledge.locate': { seconds: number; caption_id?: number | null; identifier: string; generation: number };
   'material.get': Record<string, never>;
   'window.layout': Record<string, never>;
   'window.minimize': Record<string, never>;

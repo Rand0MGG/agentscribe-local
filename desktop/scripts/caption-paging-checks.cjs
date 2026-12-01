@@ -49,7 +49,9 @@ module.exports = async function checkLivePaging(app, page, root, passed) {
     await emit('state', {...state, state:'LISTENING', preview:null});
     await emit('caption-location', {page:oldPage, identifier:1});
     await transcript.locator('[data-caption="1"].located').waitFor();
-    await transcript.press('End');
+    const endKey = process.platform === 'darwin' ? 'Meta+ArrowDown' : 'End';
+    const homeKey = process.platform === 'darwin' ? 'Meta+ArrowUp' : 'Home';
+    await transcript.press(endKey);
     await page.waitForFunction(() => {
       const el = document.querySelector('.caption-scroll');
       return el.scrollTop > 0 && el.scrollHeight - el.scrollTop - el.clientHeight < 3;
@@ -78,9 +80,9 @@ module.exports = async function checkLivePaging(app, page, root, passed) {
     await transcript.locator('[data-caption="802"]').waitFor();
     await expectRange(603);
 
-    await transcript.press('Home');
+    await transcript.press(homeKey);
     await latest.waitFor();
-    await transcript.press('End');
+    await transcript.press(endKey);
     await latest.waitFor({state:'hidden'});
     // A second End at the actual bottom does not generate another scroll event.
     await paint();

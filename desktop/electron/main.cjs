@@ -316,7 +316,7 @@ ipcMain.handle('desktop:request', async (event, request) => {
       knowledge.hide(); return;
     }
     if (method === 'knowledge.locate') {
-      const result = await service.request('captions.locate', { seconds: params.seconds, identifier: params.identifier, generation: params.generation });
+      const result = await service.request('captions.locate', params);
       window.webContents.send('desktop:event', { event: 'caption-location', data: result });
       window.show(); window.focus(); return;
     }
@@ -471,7 +471,7 @@ else {
       if (value.event === 'captions') overlayRows = value.data.rows.slice(-2);
       if (value.event === 'caption') {
         overlayRows = [...overlayRows.filter(row => row.id !== value.data.caption.id), value.data.caption]
-          .filter(row => row.source).sort((a, b) => a.id - b.id).slice(-2);
+          .filter(row => row.source).sort((a, b) => a.start - b.start || a.id - b.id).slice(-2);
       }
       publish(value);
       if (value.event === 'closed') quitAfterOwnedProcesses();

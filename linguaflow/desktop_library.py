@@ -74,7 +74,7 @@ class DesktopLibrary:
         self.preview_sequence = 0
         self.failure = self.save_error = ''
         self.save_target = None
-        self.recovery_receipt = None
+        self.exporter.recovery_receipt = None
         self.translating = self.values['translate'] if translating is None else translating
         # Freeze the recording's languages, not the preferences for the next
         # recording. Legacy files without language metadata remain unknown.
@@ -199,50 +199,39 @@ class DesktopLibrary:
         return self.deleted()
 
     def export(self, path, format='srt', recovery=False):
-        from .recording_export import FORMATS, write_export, write_recovery
+        from .recording_export import FORMATS
         if not self.item or not isinstance(path, str) or not Path(path).is_absolute() or format not in FORMATS:
             raise ValueError('请选择有效的导出位置和格式。')
         if self.session and not recovery:
             raise ValueError('请先停止录音再导出定稿。')
-        target = Path(path).resolve()
-        # A native save dialog is required by the Electron main process. Still
-        # reject overwriting source/session data inside any recording directory.
-        if target == self.library.root or self.library.root in target.parents:
-            raise ValueError('请导出到录音库之外，避免覆盖录音或课程原件。')
-        from .storage_io import Directory, identity
-        with Directory(target.parent) as directory:
-            parent_identity = identity(directory.info)
-        if not self.exporter.busy:
+        first = not self.exporter.busy
+        item = {'recording_token': (self.generation, self.item['id']), 'format': format, 'name': self.item['name'],
+                'recovery': recovery, 'state': 'recovery' if recovery else 'export'}
+        self.exporter.enqueue(path, self.library.root, item, self.revision, preview_captions(self.captions, self.preview))
+        if first:
             self.export_errors = []
-        self.export_sequence += 1
-        item = {'recording_token': (self.generation, self.item['id']), 'path': str(target), 'format': format, 'name': self.item['name'], 'recovery': recovery,
-                'state': 'recovery' if recovery else 'export', 'parent_identity': parent_identity}
-        self.exporter.submit(write_recovery if recovery else write_export,
-                             (-self.export_sequence, str(target)), self.revision, item,
-                             preview_captions(self.captions, self.preview))
         self.emit('notice', {'key': 'export', 'text': '正在导出…', 'busy': True})
 
     def _exported(self, snapshot, _state, error):
-        if not error and snapshot.item.get('recovery'):
-            from .recording_export import ExportReceipt
-            if isinstance(snapshot.result, ExportReceipt):
-                self.recovery_receipt = (snapshot, snapshot.result)
-            else:
-                error = '未取得有效备份回执，请重新备份。'
+        from .recording_export import ExportReceipt
+        if not error and snapshot.item.get('recovery') and not isinstance(snapshot.result, ExportReceipt):
+            error = '未取得有效备份回执，请重新备份。'
         if error:
             self._export_failed(snapshot, error)
         else:
             self.changed()
 
     def _export_failed(self, snapshot, error):
-        if self.recovery_receipt and self.recovery_receipt[0].token == snapshot.token:
-            self.recovery_receipt = None
         self.export_errors.append(f"{Path(snapshot.item['path']).name}：{error}")
         self.changed()
 
     def _exports_finished(self):
         self.emit('notice', {'key': 'export', 'text': '导出失败：' + '；'.join(self.export_errors)
                             if self.export_errors else '导出完成', 'error': bool(self.export_errors)})
+
+    @property
+    def recovery_receipt(self):
+        return self.exporter.recovery_receipt
 
     def _recovery_ready(self):
         receipt = self.recovery_receipt
@@ -255,7 +244,7 @@ class DesktopLibrary:
             raise ValueError('录音内容已变化，请先停止并重新备份全部文字。')
         from .recording_export import check_export
         snapshot, receipt = self.recovery_receipt
-        check_export(snapshot.item['path'], receipt)
+        check_export(snapshot.item['path'], receipt, outside=snapshot.item['library_identity'])
         if not self.recording.release_lock(recovered=True):
             raise ValueError('录音仍在处理，请等待完成后重试关闭。')
         self.autosave.stop()

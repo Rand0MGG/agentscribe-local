@@ -32,6 +32,7 @@ def install():
             reader.start()
             original_player, original_emit = service._player, service.emit
             original_bootstrap = service.routes['bootstrap']
+            devices = [dict(id='1', loopback=False, name='隔离输入'), dict(id='2', loopback=True, name='隔离系统音频')]
             def emit(event, data):
                 if event == 'audio-command':
                     adapter.stdin.write(json.dumps(data)+'\n')
@@ -51,10 +52,15 @@ def install():
             def bootstrap():
                 value = original_bootstrap()
                 value['no_audio'] = False
-                value['devices'] = [dict(id=1,loopback=False,name='隔离输入'),dict(id=2,loopback=True,name='隔离系统音频')]
+                value['devices'] = devices
                 return value
+            def refresh_devices():
+                # Opening the source menu uses this inventory without starting a hardware discovery worker.
+                service.emit('devices', devices)
+                return devices
             service.emit, service._player = emit, player
             service.routes['bootstrap'] = bootstrap
+            service.routes['audio.refresh'] = refresh_devices
         try:
             return original_exec(dispatcher)
         finally:

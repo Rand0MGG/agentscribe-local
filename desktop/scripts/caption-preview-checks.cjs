@@ -32,6 +32,29 @@ module.exports = async function(app, page, passed) {
     await send([{event:'clock', data:{seconds:75}}]);
     await controls.getByText(/01:15$/).waitFor();
     assert(await controls.getByRole('button', {name:'暂停'}).isEnabled());
+    if (process.platform === 'darwin') {
+      const resize = size => app.evaluate(({BrowserWindow}, size) => {
+        const win = BrowserWindow.getAllWindows().find(w => !w.webContents.getURL().includes('#'));
+        const previous = win.getContentSize();
+        if (size) win.setContentSize(...size);
+        return previous;
+      }, size);
+      const originalSize = await resize(null);
+      try {
+        for (const width of [640, 1280]) {
+          await resize([width, originalSize[1]]);
+          await page.waitForFunction(w => innerWidth === w, width);
+          const bar = await page.locator('.titlebar').boundingBox();
+          for (const name of ['暂停', '停止']) {
+            const box = await controls.getByRole('button', {name, exact:true}).boundingBox();
+            assert.equal(box.width, 26);
+            assert.equal(box.height, 26);
+            assert(box.y >= bar.y && box.y + box.height <= bar.y + bar.height && box.x >= 80);
+          }
+        }
+      } finally { await resize(originalSize); }
+      passed.push('macOS titlebar contains both recording controls at 640 and 1280 pixels with space for window buttons');
+    }
     await send([{event:'state', data:{...state, state:'PAUSED', capture:{...capture, label:'已暂停'}}}]);
     await controls.getByText('已暂停').waitFor();
     assert(await controls.getByRole('button', {name:'继续录音'}).isEnabled());

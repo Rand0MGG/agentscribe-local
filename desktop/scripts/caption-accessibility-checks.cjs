@@ -16,6 +16,13 @@ module.exports = async function captionAccessibility(page, passed) {
   await page.keyboard.press('Space');
   await page.locator('[data-caption="650"].playing').waitFor();
   await page.keyboard.press('Home');
+  if (process.platform === 'darwin') {
+    await page.keyboard.press('Meta+ArrowDown');
+    assert.equal(await buttons.last().evaluate(el => document.activeElement === el), true);
+    await page.keyboard.press('Meta+ArrowUp');
+    assert.equal(await buttons.first().evaluate(el => document.activeElement === el), true);
+    passed.push('macOS Command-Down and Command-Up move focus between caption 650 and caption 1');
+  }
   await page.keyboard.press('Tab');
   assert.equal(await page.evaluate(() => document.activeElement.classList.contains('caption-seek')), false);
   assert.equal(await page.locator('[data-caption="1"] .source').getAttribute('lang'), 'en');

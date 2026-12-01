@@ -3,11 +3,12 @@ import { Button, Choice, EditDialog, Icon, Modal } from './components';
 import { CourseNavigation } from './CourseNavigation';
 import { CourseChat, chatActions, type ChatAttempt } from './CourseChat';
 import { APIConnectionsManager, APIModelPicker, useAPIConnections } from './APIConnections';
-import { bridge, clock, request, type Bootstrap, type ConversationTurn } from './types';
+import { bridge, clock, request, type Bootstrap, type ConversationTurn, type RequestArgs } from './types';
 
 type Term = { canonical: string; aliases: string[]; aliasesText?: string; evidence_ids: string[]; approved: boolean; origin: string };
 const courseDrafts = new Map<string, Term[]>();
-export function Knowledge({ onClose, active, recordingName, onSeek }: { onClose?: () => void; active: boolean; recordingName: string; onSeek: (seconds: number, identifier: string) => void }) {
+export type CaptionSource = Omit<RequestArgs<'knowledge.locate'>[0], 'generation'>;
+export function Knowledge({ onClose, active, recordingName, onSeek }: { onClose?: () => void; active: boolean; recordingName: string; onSeek: (source: CaptionSource) => void }) {
   const detached = !!onClose;
   const [view, setView] = useState<any>({}), [message, setMessage] = useState('正在打开课程…'), [taskBusy, setBusy] = useState(false), [connected, setConnected] = useState(false);
   const busy = taskBusy || !connected;
@@ -157,7 +158,10 @@ export function Knowledge({ onClose, active, recordingName, onSeek }: { onClose?
     return <div className="reference-list">{rows.map((ref: any, index: number) => {
       const source = sources?.[ref.id];
       const link = <Button key={`${ref.id}-${index}`} variant="quiet" disabled={!source || active && source.kind === 'caption'} onClick={() => {
-        if (source.kind === 'caption') onSeek(source.start || 0, view.manifest?.session_id);
+        if (source.kind === 'caption') {
+          const match = /^caption:(\d+)$/.exec(ref.id);
+          onSeek({ seconds: source.start || 0, identifier: view.manifest?.session_id, caption_id: match ? Number(match[1]) : null });
+        }
         else { setPage(ref.id.replace(/^block:/, '').replace(/:visual$/, '')); setTab('课件'); }
       }} title={ref.quote}>{source?.kind === 'caption' ? `课堂原文 · ${clock(source.start || 0)}` : source?.title || ref.id}{source?.page ? ` · 第 ${source.page} 页` : ''}</Button>;
       return withQuotes ? <div className="chat-source" key={`${ref.id}-${index}`}>{link}{ref.quote && <blockquote>{ref.quote}</blockquote>}</div> : link;
@@ -295,5 +299,5 @@ export function KnowledgeWindow() {
     });
   }, []);
   return <>{error && <p className="error" role="alert">{error}</p>}<Knowledge active={active} recordingName={recordingName} onClose={() => request('knowledge.dismiss').catch(error => setError(error.message))}
-    onSeek={(seconds, identifier) => { if (generation.current !== null) request('knowledge.locate', { seconds, identifier, generation: generation.current }).catch(error => setError(error.message)); }} /></>;
+    onSeek={source => { if (generation.current !== null) request('knowledge.locate', { ...source, generation: generation.current }).catch(error => setError(error.message)); }} /></>;
 }

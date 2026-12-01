@@ -14,7 +14,9 @@ def test_caption_order_survives_revisions_removals_and_bulk_load():
     assert rows.ordered_ids is order and order == (1, 4)
     rows[2] = Caption(2, .5, 1, 'two', 'en')
     assert rows.ordered_ids == (1, 2, 4)
+    rows[4] = replace(rows[4], start=0)
+    assert rows.ordered_ids == (1, 4, 2)
     del rows[1]
-    assert rows.ordered_ids == (2, 4)
+    assert rows.ordered_ids == (4, 2)
     rows.clear()
     assert not rows and rows.ordered_ids == ()

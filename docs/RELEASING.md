@@ -34,6 +34,8 @@
 
 ### 正式发行构建
 
+桌面 CI、候选包、Mac 预览包和正式包共用前端准备步骤。两端在干净检出中按所选版本的锁文件安装 npm 依赖、准备 Electron 并构建前端，再运行无音频测试和封装。构建历史标签时，从启动该次工作流的提交加载准备步骤。打包工具的 `--fetch` 复用校验通过的缓存。校验失败会重新下载，只有新下载的文件通过摘要校验才替换缓存。
+
 1. 在目标系统构建；检查源码干净、版本/标签/main 完整 SHA 一致，审查所有待发行差异。不能把运行器名称当作架构证明。
 2. `prepare-release.yml` 选择已审核 main SHA、已有不可变标签和目标平台，调用同一生产脚本，不在 CI 临时改版本。普通平台推送只运行开发检查。
 3. Mac 用 `scripts/build_macos.py --fetch` 后再运行同脚本。Windows 在 x64 MSVC 开发命令行运行 `scripts/build_windows.py --fetch`、同脚本构建载荷，再用 `scripts/build_windows_installer.py --payload <载荷目录> --iscc <Inno 7 编译器> --fetch` 封装安装器。CI 通过 `prepare_compiler()` 按 `packaging/windows/inno.json` 的 URL/SHA256 准备固定的便携 Inno 7，仅写入 `.work/packaging/`，不注册文件关联；随后运行真实长许可证路径编译回归。Inno 6 无法完整编译长路径许可文件，不能靠省略许可或缩短测试路径通过。

@@ -108,7 +108,16 @@ async function main() {
  const rail=page.getByRole('navigation',{name:'主页面'});
  const readingPosition=await scroll.evaluate(node=>node.scrollTop);
  await rail.getByRole('button',{name:'对话'}).click();
+ const searchInput=page.getByRole('textbox',{name:'搜索当前录音字幕'});
+ if(process.platform==='darwin'){
+  await page.keyboard.press('Meta+f');
+  assert.equal(await searchInput.count(),0);
+ }
  await page.getByRole('button',{name:'打开常规设置'}).click();
+ if(process.platform==='darwin'){
+  await page.keyboard.press('Meta+f');
+  assert.equal(await searchInput.count(),0);
+ }
  await page.getByRole('button',{name:/返回对话/}).click();
  await rail.getByRole('button',{name:'工作台'}).click();
  await back.waitFor();
@@ -135,9 +144,16 @@ async function main() {
  await page.locator('[data-caption="1"].playing').waitFor();
  assert.equal(await transcript.locator('[data-caption]').count(),650);
  passed.push('Seeking beyond the former 200/400 boundaries and back retains every caption');
+ if(process.platform==='darwin'){
+  await transcript.press('Meta+f');
+  await searchInput.waitFor();
+  assert(await searchInput.evaluate(el=>el===document.activeElement));
+  await searchInput.press('Escape');
+  await searchInput.waitFor({state:'hidden'});
+  passed.push('macOS Command-F opens and focuses caption search only in the recording workbench');
+ }
  await page.getByRole('button',{name:'更多操作',exact:true}).click();
  await page.getByRole('menuitem',{name:'查找字幕',exact:true}).click();
- const searchInput=page.getByRole('textbox',{name:'搜索当前录音字幕'});
  const hits=page.getByRole('listbox',{name:'匹配字幕'});
  await searchInput.fill('Sentence');
  await hits.getByRole('option').first().waitFor();
@@ -147,6 +163,12 @@ async function main() {
  await hits.locator('[aria-posinset="650"][aria-selected="true"]').waitFor();
  await hits.press('Home');
  await hits.locator('[aria-posinset="1"][aria-selected="true"]').waitFor();
+ if(process.platform==='darwin'){
+  await hits.press('Meta+ArrowDown');
+  await hits.locator('[aria-posinset="650"][aria-selected="true"]').waitFor();
+  await hits.press('Meta+ArrowUp');
+  await hits.locator('[aria-posinset="1"][aria-selected="true"]').waitFor();
+ }
  await hits.evaluate(area=>{area.scrollTop=400*64;});
  await hits.locator('[aria-posinset="401"]').waitFor();
  await searchInput.fill('Sentence 425:');
