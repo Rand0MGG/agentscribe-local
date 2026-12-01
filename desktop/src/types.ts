@@ -26,7 +26,8 @@ export type Options = { generation?: Record<string, string>; downloads: [string,
   models: Record<string, [string, string][]>; translation_devices: Record<string, string[]>;
   recommended: { backend: string; asr_model: string; translation_engine: string; translation_model: string; translation_device: string } };
 export type Interaction = { doubleClickInterval: number; dragDistance: number };
-export type Bootstrap = { version: string; platform: string; installed?: boolean; interaction?: Interaction; no_audio: boolean; audio_refreshing?: boolean; layout?: { sidebar_width: number | null }; settings: Settings; library: Library; root: string;
+export type WorkspaceView = RequestArgs<'layout.workspace'>[0]['view'];
+export type Bootstrap = { version: string; platform: string; installed?: boolean; interaction?: Interaction; no_audio: boolean; audio_refreshing?: boolean; layout?: { sidebar_width: number | null; workspace?: WorkspaceView }; settings: Settings; library: Library; root: string;
   state: State; captions: Page; devices: Device[]; device: [string, boolean] | null; options: Options; fault?: string };
 export type DeletedItem = { token: string; name: string; deleted: string };
 export type CaptionLocation = { page: Page; identifier: number | null };

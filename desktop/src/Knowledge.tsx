@@ -7,7 +7,8 @@ import { bridge, clock, request, type Bootstrap, type ConversationTurn } from '.
 
 type Term = { canonical: string; aliases: string[]; aliasesText?: string; evidence_ids: string[]; approved: boolean; origin: string };
 const courseDrafts = new Map<string, Term[]>();
-export function Knowledge({ onClose, active, recordingName, onSeek }: { onClose: () => void; active: boolean; recordingName: string; onSeek: (seconds: number, identifier: string) => void }) {
+export function Knowledge({ onClose, active, recordingName, onSeek }: { onClose?: () => void; active: boolean; recordingName: string; onSeek: (seconds: number, identifier: string) => void }) {
+  const detached = !!onClose;
   const [view, setView] = useState<any>({}), [message, setMessage] = useState('正在打开课程…'), [taskBusy, setBusy] = useState(false), [connected, setConnected] = useState(false);
   const busy = taskBusy || !connected;
   const [jump, setJump] = useState<{ id: string } | null>(null);
@@ -45,12 +46,13 @@ export function Knowledge({ onClose, active, recordingName, onSeek }: { onClose:
   const drafts = useRef(courseDrafts), course = useRef(''), dirtyRef = useRef(false), termsRef = useRef<Term[]>([]);
   dirtyRef.current = dirty; termsRef.current = terms;
   useEffect(() => {
+    if (!detached) return; // The standalone course editor owns unsaved notes and terms.
     request('window.edited', { owner: 'knowledge', dirty: addingTerm || dirty || drafts.current.size > 0 || !!editing && text !== editing.text }).catch(() => {});
     return () => { request('window.edited', { owner: 'knowledge', dirty: drafts.current.size > 0 }).catch(() => {}); };
-  }, [dirty, editing, text, addingTerm]);
+  }, [detached, dirty, editing, text, addingTerm]);
   useEffect(() => {
     const unsubscribe = bridge?.subscribe(({ event, data }) => {
-      if (event === 'knowledge-close') { closeAction.current(); return; }
+      if (event === 'knowledge-close' && detached) { closeAction.current(); return; }
       if (event === 'state' && recording.current !== (data.item?.id ?? null)) {
         recording.current = data.item?.id ?? null;
         identity.current = ''; resetChat();
@@ -99,7 +101,7 @@ export function Knowledge({ onClose, active, recordingName, onSeek }: { onClose:
       }
       if (data.type === 'error' || data.type === 'disconnected') { submittedTerms.current = null; setSavingTerms(false); submittedNote.current = null; setSavingNote(false); }
       if (data.type === 'disconnected') setConnected(false);
-      if (data.type === 'answer') { setAnswer(data); setTab('课堂笔记'); }
+      if (data.type === 'answer' && detached) { setAnswer(data); setTab('课堂笔记'); }
       if (data.type === 'chat_activity' && submittedChat.current?.owner === identity.current &&
           data.session_id === recording.current && data.course_id === course.current && typeof data.action === 'string') {
         const detail = chatActions[data.action];
@@ -119,9 +121,9 @@ export function Knowledge({ onClose, active, recordingName, onSeek }: { onClose:
     });
     request('knowledge.open').catch(error => setMessage(error.message));
     const escape = (event: KeyboardEvent) => { if (event.key === 'Escape' && !event.isComposing && !event.defaultPrevented && !document.querySelector('[role="dialog"],.popup')) closeAction.current(); };
-    document.addEventListener('keydown', escape);
+    if (detached) document.addEventListener('keydown', escape);
     return () => { unsubscribe?.(); document.removeEventListener('keydown', escape); };
-  }, []);
+  }, [detached]);
   async function command(operation: string, values: Record<string, unknown> = {}) {
     try { await request('knowledge.command', { operation, values }); return true; }
     catch (error) { const info = (error as Error).message; setMessage(info); setChatNotice(info); return false; }
@@ -192,17 +194,19 @@ export function Knowledge({ onClose, active, recordingName, onSeek }: { onClose:
   const blockedReason = !connected ? '课程后台未连接。' : active ? '录音结束并保存后可以提问。'
     : !targetReady ? '请先在下方选择课程助手模型。' : !notesAllowed ? '首次发送前，请在下方确认模型和发送权限。'
     : taskBusy && !submittedChat.current ? '其他课程任务正在进行。' : '';
-  return <section className="knowledge-window course-shell">
-    <CourseNavigation tabs={tabs} selected={tab} turns={conversation} select={name => { setJump(null); setTab(name); }}
-      locate={id => { setTab('对话'); setJump({ id }); }} manage={() => setManageConnections(true)} />
+  return <section className={detached ? 'knowledge-window course-shell' : 'inline-course'}>
+    {detached && <CourseNavigation tabs={tabs} selected={tab} turns={conversation} select={name => { setJump(null); setTab(name); }}
+      locate={id => { setTab('对话'); setJump({ id }); }} manage={() => setManageConnections(true)} />}
     <main className={`workspace course-main ${isChat ? 'is-chat' : 'is-resource'}`}>
       <header className="workspace-header course-topbar"><div className="course-context"><Icon name="wave" /><span>{recordingName || '课程助手'}</span></div>
+        {!detached && !isChat && conversation && <Button variant="quiet" onClick={() => setTab('对话')}>返回对话</Button>}
         {!isChat && <Button variant="quiet" className="course-model-control" onClick={() => setChatSettings(true)}><Icon name="settings" />模型与发送权限</Button>}
       </header>
       {view.model_error && <p role="alert" className="error">{view.model_error}</p>}
       {!isChat && <div className="course-page-heading"><h2>{tab === '对话' ? '课程对话' : tab}</h2><p role="status" className="knowledge-status">{message}</p></div>}
       {!chatSettings && isChat && chatNotice && <p className="error" role="alert">{chatNotice}</p>}
-    <div className="knowledge-body" role="tabpanel" id="knowledge-content" aria-labelledby={`knowledge-tab-${tab}`}>{tab === '课件' && <>
+    <div className="knowledge-body" role={detached ? 'tabpanel' : 'region'} id="knowledge-content"
+      aria-label={detached ? undefined : tab} aria-labelledby={detached ? `knowledge-tab-${tab}` : undefined}>{tab === '课件' && <>
       <div className="knowledge-row"><span>关联课程</span><Choice label="关联课程" value={association || '__none'} options={view.course_options?.length ? view.course_options.map((row: any) => ({ value: row.id, label: row.name })) : [{value:'__none',label:'尚未关联课程'}]} disabled={active || busy} onChange={setAssociation} /><Button disabled={active || busy || !association} onClick={() => command('associate', { folder_id: association })}>使用此课程</Button></div>
       <div className="knowledge-row"><Button disabled={active || busy} onClick={() => command('import')}>导入课件</Button><Button disabled={active || busy || !blocks.length} onClick={() => command('preview')}>准备本地原页</Button><Choice label="课件页" disabled={!blocks.length} value={block?.id || '__none'} options={blocks.length ? blocks.map((row: any) => ({ value: row.id, label: `${row.title} · 第 ${row.page} 页` })) : [{value:'__none',label:' '}]} onChange={setPage} /></div>
       <div className="material-reading" ref={reading}>{image && <img className="material-image" src={image} alt={`课件原页 ${block?.page || ''}`} />}
@@ -251,7 +255,7 @@ export function Knowledge({ onClose, active, recordingName, onSeek }: { onClose:
         {usage && <small>{usage}</small>}
       </div>
     </Modal>}
-    {(dirty || drafts.current.size > 0) && <div className="knowledge-close"><Button onClick={async () => { drafts.current.clear(); setTerms(view.course?.terms || []); setDirty(false); await request('window.edited', { owner: 'knowledge', dirty: false }); onClose(); }}>放弃未保存的术语并关闭</Button></div>}
+    {onClose && (dirty || drafts.current.size > 0) && <div className="knowledge-close"><Button onClick={async () => { drafts.current.clear(); setTerms(view.course?.terms || []); setDirty(false); await request('window.edited', { owner: 'knowledge', dirty: false }); onClose(); }}>放弃未保存的术语并关闭</Button></div>}
     {addingTerm && <EditDialog trackEdit={false} title="添加术语" onClose={() => setAddingTerm(false)} onSave={async canonical => {
       if (!canonical.trim()) throw new Error('请输入术语。');
       setTerms(old => [...old, { canonical: canonical.trim(), aliases: [], evidence_ids: [], approved: true, origin: 'manual' }]);

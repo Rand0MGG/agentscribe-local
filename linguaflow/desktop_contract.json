@@ -549,6 +549,14 @@
     },
     "result": "number"
   },
+  "layout.workspace": {
+    "handler": "set_workspace_view",
+    "forward": true,
+    "params": {
+      "view": { "type": "string", "ts": "'chat' | 'recording'" }
+    },
+    "result": "unknown"
+  },
   "overlay.get": {
     "handler": "overlay_preferences",
     "forward": false,

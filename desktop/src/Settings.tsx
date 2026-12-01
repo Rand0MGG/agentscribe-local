@@ -10,10 +10,10 @@ function deviceLabel(data: Bootstrap, device: string) {
   return data.options.asr_device_labels[device] ?? (device === 'metal' ? 'Apple GPU · Metal' : device);
 }
 
-export function SettingsPage({ data, values, state, updatesBusy, update, audioBusy, audioMessage, onClose, onDeleted, perform, onPatch, onCategory, initialCategory = '常规' }: {
+export function SettingsPage({ data, values, state, updatesBusy, update, audioBusy, audioMessage, onClose, onDeleted, perform, onPatch, onCategory, returnLabel = '返回录音', initialCategory = '常规' }: {
   audioBusy: boolean; audioMessage: string; data: Bootstrap; values: Settings; state: State; updatesBusy: boolean; update?: { text?: string }; onClose: () => void; onDeleted: () => void;
   perform: <M extends Method>(method: M, ...args: RequestArgs<M>) => Promise<RequestResults[M] | undefined>;
-  onPatch: (values: Settings) => void; onCategory?: (category: string) => void; initialCategory?: string;
+  onPatch: (values: Settings) => void; onCategory?: (category: string) => void; initialCategory?: string; returnLabel?: string;
 }) {
   const [category, setCategory] = useState(initialCategory), [query, setQuery] = useState('');
   useEffect(() => { onCategory?.(category); }, [category, onCategory]);
@@ -74,7 +74,7 @@ export function SettingsPage({ data, values, state, updatesBusy, update, audioBu
       { value: 'settings', label: '模型设置…' },
     ]} onChange={selectModel} /></div>;
   }
-  return <div className="settings-page"><aside className="settings-nav"><Button variant="quiet" onClick={onClose}>←  返回录音</Button>
+  return <div className="settings-page"><aside className="settings-nav"><Button variant="quiet" onClick={onClose}>←  {returnLabel}</Button>
     <input aria-label="搜索设置" placeholder="搜索设置…" value={query} onChange={e => setQuery(e.target.value)} />
     <p className="settings-eyebrow">工作空间</p><nav>{visibleCategories.map(value => <Button key={value} variant="quiet" className={category === value ? 'selected' : ''} onClick={() => setCategory(value)}>{value}</Button>)}</nav>
     {category !== 'API 连接' && <p className="settings-footnote">更改将用于下一次录音</p>}

@@ -3,6 +3,8 @@ import { Tooltip } from 'radix-ui';
 import { CaptionText } from './CaptionText';
 import { RecordingIsland } from './RecordingIsland';
 import { Playback } from './Playback';
+import { WorkspaceNavigation } from './WorkspaceNavigation';
+import type { WorkspaceView } from './types';
 import { ActionMenu, Button, Choice, EditDialog, Range, SettingsRow, Toggle } from './components';
 
 /** Manual reference uses the exact primitives imported by the real workspace. */
@@ -11,11 +13,13 @@ export function ComponentLab() {
   const [enabled, setEnabled] = useState(true), [volume, setVolume] = useState(100), [dialog, setDialog] = useState(false);
   const [caption, setCaption] = useState(''), [recording, setRecording] = useState(false);
   const [position, setPosition] = useState(7000);
+  const [workspace, setWorkspace] = useState<WorkspaceView>('chat');
   const [message, setMessage] = useState('示例组件；不连接设备或创建录音。');
   function appearance(value: string) { document.documentElement.dataset.theme = value; setTheme(value); }
   return <Tooltip.Provider><main className="component-lab"><h1>共享组件 · 示例</h1><p>{message}</p>
     <div className="settings-group"><SettingsRow title="外观"><Choice label="示例外观" value={theme} options={[{ value: 'light', label: '浅色' }, { value: 'dark', label: '深色' }]} onChange={appearance} /></SettingsRow>
       <SettingsRow title="按钮"><Button>普通操作</Button><Button variant="primary">主要操作</Button><Button disabled>不可用</Button></SettingsRow>
+      <SettingsRow title="主页面导航"><WorkspaceNavigation current={workspace} onSelect={setWorkspace} /></SettingsRow>
       <SettingsRow title="长列表与键盘选择"><Choice label="示例选项" value={selected} onChange={setSelected} options={Array.from({ length: 16 }, (_, i) => ({ value: String(i + 1), label: `${i + 1} · 长中文名称与 English text`, disabled: i === 2 }))} /></SettingsRow>
       <SettingsRow title="操作菜单"><ActionMenu actions={[{ label: '可用操作', run: () => setMessage('示例操作已触发') }, { label: '不可用操作', disabled: true, run: () => {} }, { label: '危险操作示例', danger: true, run: () => setMessage('只展示样式，不删除文件') }]} /></SettingsRow>
       <SettingsRow title="开关"><Toggle label="示例开关" value={enabled} onChange={setEnabled} /></SettingsRow>

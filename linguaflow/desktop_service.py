@@ -329,11 +329,14 @@ class DesktopService(DesktopModels, DesktopLibrary, DesktopKnowledge, Owner):
     def bootstrap(self):
         from . import __version__
         from .translation_models import HY_GENERATION, NLLB_GENERATION
+        workspace = self.prefs.value('electron_workspace')
+        if workspace not in ('chat', 'recording'):
+            workspace = 'recording' if self.library.index['sessions'] else 'chat'
         return {'version': __version__, 'protocol': PROTOCOL, 'platform': sys.platform, 'installed': packaged(), 'no_audio': self.no_audio,
                 'settings': self.values, 'library': self.library.index, 'root': str(self.library.root),
                 'state': self.snapshot(), 'captions': self.page(), 'devices': self.devices, 'device': self.device,
                 'audio_refreshing': 'audio-discovery' in self.tasks,
-                'layout': {'sidebar_width': self.prefs.value('electron_sidebar_width', type=int)
+                'layout': {'workspace': workspace, 'sidebar_width': self.prefs.value('electron_sidebar_width', type=int)
                            if self.prefs.contains('electron_sidebar_width') else None},
                 'options': {'languages': LANGUAGES, 'backends': asr_backends(), 'devices': asr_devices(),
                             'asr_device_labels': ASR_DEVICE_LABELS,
@@ -717,6 +720,12 @@ class DesktopService(DesktopModels, DesktopLibrary, DesktopKnowledge, Owner):
         if not self.prefs.commit_value('electron_sidebar_width', width):
             raise OSError('录音库宽度未能保存，请检查设置目录权限。')
         return width
+
+    def set_workspace_view(self, view):
+        if view not in ('chat', 'recording'):
+            raise ValueError('请选择对话或工作台。')
+        if not self.prefs.commit_value('electron_workspace', view):
+            raise OSError('页面偏好未能保存，请检查设置目录权限。')
 
     def _next_api_request(self):
         if 'api' in self.tasks or not self.api_queue:

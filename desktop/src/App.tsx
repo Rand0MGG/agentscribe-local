@@ -1,6 +1,8 @@
 import { Deleted } from './Deleted';
 import { Transport } from './Transport';
 import { LibraryTree, ResizableSidebar, SidebarToggle } from './LibraryTree';
+import { WorkspaceNavigation } from './WorkspaceNavigation';
+import { ConversationPane } from './ConversationPane';
 import { useEffect, useRef, useState } from 'react';
 import { Tooltip } from 'radix-ui';
 import { ActionMenu, Button, Choice, ConfirmDialog, ControlPopover, EditDialog, Icon, IconMenu, InlineTitle, Modal, Tip, Toggle, type MenuAction } from './components';
@@ -11,7 +13,7 @@ import { Playback } from './Playback';
 import { LevelMeter, RecordingIsland } from './RecordingIsland';
 import { usePageTransition } from './motion';
 import { useNotifications } from './notifications';
-import { bridge, clock, request, type Bootstrap, type EventData, type Item, type Page, type Settings, type State, type Method, type RequestArgs, type DeletedItem } from './types';
+import { bridge, clock, request, type Bootstrap, type EventData, type Item, type Page, type Settings, type Method, type RequestArgs, type DeletedItem, type WorkspaceView } from './types';
 
 const blockingCommands = new Set(['recording.new', 'recording.open', 'recording.start', 'recording.stop', 'recording.pause', 'recording.save', 'recording.close_recovered', 'library.refresh', 'library.migrate']);
 
@@ -32,9 +34,10 @@ const stateLabels: Record<string, string> = { IDLE: '开始聆听', STARTING: '�
 
 export function App() {
   const [data, setData] = useState<Bootstrap | null>(null), [error, setError] = useState('');
-  const [page, setPage] = useState<Page>(emptyPage), [section, setSection] = useState('recording');
+  const [page, setPage] = useState<Page>(emptyPage), [settingsOpen, setSettingsOpen] = useState(false);
+  const [workspace, setWorkspace] = useState<WorkspaceView>('recording');
   const appearance = String(data?.settings.appearance || bridge?.initialAppearance || 'light');
-  const pageTransition = usePageTransition(section, true);
+  const pageTransition = usePageTransition(settingsOpen ? 'settings' : 'workspace', true);
   const { notice, post: setNotice, dismiss } = useNotifications();
   const [editor, setEditor] = useState<Editor | null>(null), [confirmation, setConfirmation] = useState<Confirmation | null>(null);
   const [busy, setBusy] = useState(false), [seconds, setSeconds] = useState(0), [level, setLevel] = useState(0);
@@ -79,6 +82,15 @@ export function App() {
     pendingPage.current = null;
     tail.current = value;
   }
+  function showCaptionLocation({ page, identifier }: EventData['caption-location']) {
+    if (page.generation !== stateGeneration.current) return;
+    setFollowing(false); setWorkspace('recording'); setSettingsOpen(false);
+    setPage(page); setLocate(identifier);
+  }
+  function chooseWorkspace(view: WorkspaceView) {
+    setWorkspace(view); setSettingsOpen(false);
+    request('layout.workspace', { view }).catch(error => setNotice({ text: error.message, error: true }));
+  }
   async function loadPage(start?: number) {
     const generation = stateGeneration.current;
     const changes: EventData['caption'][] = [];
@@ -117,7 +129,7 @@ export function App() {
       if (event === 'library') setData(old => old ? { ...old, library: value } : old);
       if (event === 'library-root') setData(old => old ? { ...old, root: value } : old);
       if (event === 'updates-reveal') setNotice(null, 'updates');
-      if (event === 'settings-page') { setSettingsCategory(value); setSection('settings'); }
+      if (event === 'settings-page') { setSettingsCategory(value); setSettingsOpen(true); }
       if (event === 'updates' && value.stage) {
         setUpdateEvent(value);
         const busy = ['checking', 'downloading', 'verifying', 'installing'].includes(value.stage) || !!value.releasing;
@@ -156,7 +168,7 @@ export function App() {
         offeredGuidance.current = true;
         if (value.missing.some((row: string) => row.startsWith('识别模型：') || row.startsWith('翻译模型：'))) setGuidance(value.missing);
       }
-      if (event === 'caption-location' && value.page.generation === stateGeneration.current) { setFollowing(false); setSection('recording'); setPage(value.page); setLocate(value.identifier); }
+      if (event === 'caption-location') showCaptionLocation(value);
       if (event === 'clock') setSeconds(value.seconds);
       if (event === 'level') setLevel(value);
       if (event === 'playback') {
@@ -167,6 +179,7 @@ export function App() {
     request('bootstrap').then(result => {
       if (!live) return;
       stateGeneration.current = result.state.generation;
+      setWorkspace(result.layout?.workspace ?? 'recording');
       setPlayback({ position: 0, duration: result.state.playback?.duration || 0, state: 'StoppedState', caption_id: null }); setVolume(result.state.playback?.volume ?? 100);
       setAudioBusy(!!result.audio_refreshing); setData(result); setPage(result.captions); setFolder(result.library.folders[0]?.id || '');
       if (result.fault) setNotice({ text: result.fault, error: true });
@@ -187,7 +200,7 @@ export function App() {
   }, [data?.state.preparing, data?.state.preparation_status, setNotice]);
   useEffect(() => { if (!data?.state.preparing) setPreparationHidden(false); }, [data?.state.preparing]);
   useEffect(() => { if (!modelLoading) setLoadingHidden(false); setNotice(modelLoading && !loadingHidden ? { text: '正在加载模型', busy: true } : null, 'model-loading'); }, [modelLoading, loadingHidden, setNotice]);
-  useEffect(() => { setNotice(data?.state.preparing && !preparationHidden && !(section === 'settings' && ['模型管理', '运行环境'].includes(settingsCategory)) ? { text: data.state.preparation_status + (data.state.progress ? ` · ${progressText(data.state.progress)}` : ''), busy: true } : null, 'preparation'); }, [data?.state.preparing, data?.state.preparation_status, data?.state.progress, preparationHidden, section, settingsCategory, setNotice]);
+  useEffect(() => { setNotice(data?.state.preparing && !preparationHidden && !(settingsOpen && ['模型管理', '运行环境'].includes(settingsCategory)) ? { text: data.state.preparation_status + (data.state.progress ? ` · ${progressText(data.state.progress)}` : ''), busy: true } : null, 'preparation'); }, [data?.state.preparing, data?.state.preparation_status, data?.state.progress, preparationHidden, settingsOpen, settingsCategory, setNotice]);
 
   if (!data) return <div className="startup"><h1>AgentScribe</h1><p role={error ? 'alert' : 'status'}>{error || '正在打开本地工作区…'}</p>{error && <Button onClick={async () => { try { await request('library.recover'); } catch (error) { setError((error as Error).message); } }}>{error.includes('偏好文件') ? '选择原录音库并恢复设置' : '选择其他录音保存位置'}</Button>}</div>;
   const state = data.state, active = state.state !== 'IDLE';
@@ -201,10 +214,12 @@ export function App() {
     if (blocked) return false;
     const opened = await perform('recording.open', { identifier: item.id });
     if (!opened) return false;
-    setFolder(item.folder || folder); setSection('recording');
+    setFolder(item.folder || folder);
     return true;
   };
-  const newRecording = (folderId = folder) => { setSection('recording'); perform('recording.new', { folder_id: folderId || undefined }); };
+  const newRecording = async (folderId = folder) => {
+    if (await perform('recording.new', { folder_id: folderId || undefined })) setWorkspace('recording');
+  };
   function actions(item: Item): MenuAction[] {
     let current = state.item?.folder;
     let containsCurrent = item.id === state.item?.id;
@@ -227,17 +242,31 @@ export function App() {
     return [{ label: '新录音', disabled: blocked, run: () => newRecording(item.id) },
       { label: '新建子文件夹', disabled: blocked, run: () => setEditor({ title: '新建子文件夹', save: name => request('folder.create', { name, parent: item.id }) }) }, ...actions(item)];
   }
+  const visibleWorkspace = settingsOpen ? null : workspace;
+  const workbenchVisible = visibleWorkspace === 'recording';
+  const pauseLabel = state.state === 'PAUSED' ? '继续录音' : '暂停';
+  const recordingControls = <><Tip label={pauseLabel}><Button className="icon-button" tabIndex={0} aria-label={pauseLabel} disabled={!['LISTENING', 'PAUSED'].includes(state.state) || !!state.failure} onClick={() => perform('recording.pause')}><Icon name={state.state === 'PAUSED' ? 'play' : 'pause'} /></Button></Tip>
+    <Tip label="停止"><Button variant="primary" className="transport-button" tabIndex={0} aria-label="停止" disabled={state.state === 'STOPPING'} onClick={() => perform('recording.stop')}><Icon name="stop" /></Button></Tip></>;
   return <Tooltip.Provider delayDuration={550}><div className={`app ${data.platform}`}>
-    <header className="titlebar" aria-label="窗口拖动区域" />
-    <div className="page-stack" ref={pageTransition}>{section === 'settings' && <SettingsPage audioBusy={audioBusy} audioMessage={audioMessage} updatesBusy={updatesBusy} update={updateEvent} initialCategory={settingsCategory} data={data} values={data.settings} state={state} onClose={() => setSection('recording')} onDeleted={async () => { const result = await perform('trash.list'); if (result) setDeleted(result); }} perform={perform} onPatch={setSettings} onCategory={setSettingsCategory} />}<div className="workspace-layout" hidden={section !== 'recording'}>
+    <header className="titlebar" aria-label="窗口拖动区域">{active && !workbenchVisible && <div className="workspace-recording-status" role="group" aria-label="当前录音">
+      <span className={`record-dot${state.state === 'PAUSED' ? ' paused' : ''}`} /><span>{state.capture?.label || stateLabels[state.state]}</span>
+      <span className="capture-time">{clock(seconds)}</span>{recordingControls}</div>}</header>
+    <div className="workspace-shell">
+      <WorkspaceNavigation current={visibleWorkspace} onSelect={chooseWorkspace} />
+      <div className="page-stack" ref={pageTransition}>
+        {settingsOpen && <SettingsPage data={data} values={data.settings} state={state} audioBusy={audioBusy} audioMessage={audioMessage}
+          updatesBusy={updatesBusy} update={updateEvent} initialCategory={settingsCategory} onCategory={setSettingsCategory}
+          returnLabel={workspace === 'chat' ? '返回对话' : '返回录音'} onClose={() => setSettingsOpen(false)}
+          onDeleted={async () => { const result = await perform('trash.list'); if (result) setDeleted(result); }} perform={perform} onPatch={setSettings} />}
+        <div className="workspace-layout" hidden={settingsOpen}>
       <ResizableSidebar preferred={data.layout?.sidebar_width} onCommit={async width => {
-        try { const saved = await request('layout.sidebar', { width }); setData(old => old ? { ...old, layout: { sidebar_width: saved } } : old); }
+        try { const saved = await request('layout.sidebar', { width }); setData(old => old ? { ...old, layout: { ...old.layout, sidebar_width: saved } } : old); }
         catch (error) { setNotice({ text: (error as Error).message, error: true }); throw error; }
       }}><div className="brand">AgentScribe</div><Button className="navigation sidebar-action" variant="quiet" aria-label="新录音" title="新录音" disabled={blocked} onClick={() => newRecording()}><Icon name="new" /><span className="sidebar-label">新录音</span></Button>
-        <SidebarToggle /><div className="folder-heading"><span className="sidebar-label">文件夹</span><Tip label="新建文件夹" side="right"><Button className="sidebar-action sidebar-icon-action" variant="quiet" aria-label="新建文件夹" disabled={blocked} onClick={() => setEditor({ title: '新建文件夹', save: name => request('folder.create', { name }) })}><Icon name="folder-add" /></Button></Tip></div>
+        <SidebarToggle /><div className="folder-heading"><span className="sidebar-label">{workspace === 'chat' ? '录音对话' : '文件夹'}</span><Tip label="新建文件夹" side="right"><Button className="sidebar-action sidebar-icon-action" variant="quiet" aria-label="新建文件夹" disabled={blocked} onClick={() => setEditor({ title: '新建文件夹', save: name => request('folder.create', { name }) })}><Icon name="folder-add" /></Button></Tip></div>
         <LibraryTree library={data.library} current={state.item?.id} folder={folder} blocked={blocked} onOpen={open} onFolder={setFolder} actions={actions} folderActions={folderActions} /><div className="sidebar-bottom"><Button className="sidebar-action" variant="quiet" aria-label="最近删除" title="最近删除" onClick={async () => { const result = await perform('trash.list'); if (result) setDeleted(result); }}><Icon name="trash" /><span className="sidebar-label">最近删除</span></Button>
-        <Button className="sidebar-action" variant="quiet" aria-label={updatesBusy ? '正在检查…' : '检查更新'} title={'检查更新'} disabled={updatesBusy} onClick={() => perform('updates.check')}><Icon name="download" /><span className="sidebar-label">{updatesBusy ? '正在检查…' : '检查更新'}</span></Button><Button className="sidebar-action" variant="quiet" aria-label="设置" title="设置" onClick={() => setSection('settings')}><Icon name="settings" /><span className="sidebar-label">设置</span></Button></div>
-      </ResizableSidebar><main className="workspace"><header className="workspace-header"><InlineTitle key={state.generation} value={state.item?.name || state.draft?.name || '新录音'} disabled={busy || state.migrating || state.closing || !!state.save_error} onSave={name => request('item.rename', { identifier: state.item?.id ?? null, name })} />
+        <Button className="sidebar-action" variant="quiet" aria-label={updatesBusy ? '正在检查…' : '检查更新'} title={'检查更新'} disabled={updatesBusy} onClick={() => perform('updates.check')}><Icon name="download" /><span className="sidebar-label">{updatesBusy ? '正在检查…' : '检查更新'}</span></Button><Button className="sidebar-action" variant="quiet" aria-label="设置" title="设置" onClick={() => setSettingsOpen(true)}><Icon name="settings" /><span className="sidebar-label">设置</span></Button></div>
+      </ResizableSidebar><main className="workspace" aria-label="录音工作台" hidden={!workbenchVisible}><header className="workspace-header"><InlineTitle key={state.generation} value={state.item?.name || state.draft?.name || '新录音'} disabled={busy || state.migrating || state.closing || !!state.save_error} onSave={name => request('item.rename', { identifier: state.item?.id ?? null, name })} />
         <div className="header-actions">{data.settings.beta_features && <Button className="knowledge-header" variant="quiet" disabled={!state.item} onClick={() => perform('knowledge.window')}>课程助手 · Beta</Button>}
           <ActionMenu actions={[
             { label: '悬浮字幕', run: () => perform('overlay.toggle') },
@@ -259,7 +288,7 @@ export function App() {
             ...(state.item ? actions(state.item) : []),
           ]} />
         </div></header>
-        <Captions seekRevision={seekRevision} visible={section === 'recording'} interaction={data.interaction} page={page} state={state} position={playback.state === 'StoppedState' && playback.position === 0 ? -1 : playback.position} onPage={loadPage} onSeek={milliseconds => perform('playback.seek', { milliseconds, play: true })} locate={locate} onFollow={setFollowing} summary={state.draft ? <div className="pending-summary"><h2>准备开始录音</h2><p>点击下方开始按钮，即可聆听。</p><p>音频来源 · {data.devices.find(row => row.id === data.device?.[0] && row.loopback === data.device?.[1])?.name || '请选择音频来源'}</p><p>语言 · {String(data.settings.source)}{data.settings.translate ? ` → ${data.settings.target}` : ' · 仅识别原文'}</p><p>保存到 · {data.library.folders.find(row => row.id === state.draft?.folder)?.name}</p><small>下方图标调整设置 · 顶部标题修改名称</small></div> : undefined} />
+        <Captions seekRevision={seekRevision} visible={workbenchVisible} interaction={data.interaction} page={page} state={state} position={playback.state === 'StoppedState' && playback.position === 0 ? -1 : playback.position} onPage={loadPage} onSeek={milliseconds => perform('playback.seek', { milliseconds, play: true })} locate={locate} onFollow={setFollowing} summary={state.draft ? <div className="pending-summary"><h2>准备开始录音</h2><p>点击下方开始按钮，即可聆听。</p><p>音频来源 · {data.devices.find(row => row.id === data.device?.[0] && row.loopback === data.device?.[1])?.name || '请选择音频来源'}</p><p>语言 · {String(data.settings.source)}{data.settings.translate ? ` → ${data.settings.target}` : ' · 仅识别原文'}</p><p>保存到 · {data.library.folders.find(row => row.id === state.draft?.folder)?.name}</p><small>下方图标调整设置 · 顶部标题修改名称</small></div> : undefined} />
         {showDiagnostics && <pre className="diagnostics" aria-label="诊断记录">{diagnostics.join('\n') || '暂无运行记录'}</pre>}
         <Transport active={active} playback={!active && state.has_audio}>{geometry => <>
           {!active && state.has_audio && <Playback maxVolume={state.playback?.supports_gain === false ? 100 : 300} geometry={geometry} position={playback.position} duration={playback.duration} playing={playback.state === 'PlayingState'} disabled={data.no_audio || busy} volume={volume}
@@ -272,20 +301,29 @@ export function App() {
               }} refreshing={audioBusy} refreshStatus={audioMessage} refresh={() => { perform('audio.refresh'); }} />
               <ControlPopover label="语言设置" icon="language"><label>原文语言</label><Choice label="原文语言" value={String(data.settings.source)} options={[...(data.settings.backend === 'wlk-whisper' ? [{ value: '自动检测', label: '自动检测' }] : []), ...languages]} onChange={value => setSettings({ source: value })} /><label>翻译为</label><Choice label="翻译语言" value={String(data.settings.target)} options={languages} onChange={value => setSettings({ target: value })} /><label>启用翻译</label><Toggle label="启用翻译" disabled={!state.translation_available} value={!!data.settings.translate && state.translation_available} onChange={value => setSettings({ translate: value })} />{active && <p>语言变化在下次录音生效。</p>}</ControlPopover>
               {!active && <IconMenu label="保存文件夹" icon="folder" disabled={blocked} value={state.draft?.folder || folder} options={data.library.folders.map(row => ({ value: row.id, label: row.name }))} onChange={value => { setFolder(value); perform('recording.new', { folder_id: value, name: state.draft?.name }); }} />}
-              {active ? <><Tip label={state.state === 'PAUSED' ? '继续录音' : '暂停'}><Button className="icon-button" aria-label={state.state === 'PAUSED' ? '继续录音' : '暂停'} disabled={!['LISTENING', 'PAUSED'].includes(state.state) || !!state.failure} onClick={() => perform('recording.pause')}><Icon name={state.state === 'PAUSED' ? 'play' : 'pause'} /></Button></Tip><Tip label="停止"><Button variant="primary" className="transport-button" aria-label="停止" disabled={state.state === 'STOPPING'} onClick={() => perform('recording.stop')}><Icon name="stop" /></Button></Tip></> :
+              {active ? recordingControls :
                 <Tip label="开始聆听"><Button variant="primary" className="transport-button" aria-label="开始聆听" disabled={busy || (state.preparation_blocks_recording ?? state.preparing) || state.saving || state.closing || state.update_fenced || data.no_audio || !sourceAvailable} onClick={() => perform('recording.start')}><Icon name="play" /></Button></Tip>}
           </RecordingIsland>}
           {!active && state.saving && !state.closing && <p className="status" role="status">正在保存…</p>}
           {(state.failure || state.save_error || state.closing) && <p className="status error" role="alert">{state.save_error || state.failure || '正在保存并退出…'}</p>}
         </>}</Transport>
-      </main></div></div>
-    {notice && <aside className={`notification ${notice.error ? 'error' : ''}`} role={notice.error ? 'alert' : 'status'}><span>{notice.text}</span>{notice.key === 'updates' && updateEvent?.stage === 'available' && <Button onClick={() => setUpdateNotes(true)}>查看更新</Button>}{notice.key === 'updates' && updateEvent?.stage === 'ready' && <Button onClick={() => perform('updates.action', { action: 'install' })}>重启更新</Button>}{notice.key === 'updates' && ['checking', 'downloading', 'waiting'].includes(updateEvent?.stage) && <Button onClick={() => perform('updates.action', { action: updateEvent.stage === 'waiting' ? 'cancel_wait' : 'cancel' })}>{updateEvent.stage === 'waiting' ? '取消等待' : '取消'}</Button>}{notice.busy && <span className="notice-progress" role="progressbar" aria-label="正在处理"><i /></span>}{['preparation', 'preparation-result'].includes(notice.key || '') && <><Button onClick={() => { setSettingsCategory('模型管理'); setSection('settings'); }}>查看准备</Button>{!state.preparing && state.preparation_recovery && <Button onClick={() => perform('models.retry')}>{state.preparation_recovery}</Button>}{state.preparing && <Button disabled={state.preparation_cancelling} onClick={() => perform('models.cancel')}>取消准备</Button>}</>}{notice.key === 'migration' && state.migrating && <Button onClick={() => perform('library.cancel_migration')}>取消迁移</Button>}<Button variant="quiet" aria-label="收起通知" onClick={() => { if (notice.key === 'preparation') setPreparationHidden(true); else if (notice.key === 'model-loading') setLoadingHidden(true); dismiss(notice.key!); }}>×</Button></aside>}
+      </main><ConversationPane key={state.item?.id ?? 'draft'} visible={visibleWorkspace === 'chat'} item={state.item}
+        enabled={!!data.settings.beta_features} pendingRecording={active || state.saving || state.dirty || !!state.save_error}
+        onSettings={() => { setSettingsCategory('常规'); setSettingsOpen(true); }} onWorkbench={() => chooseWorkspace('recording')}
+        onSeek={async (seconds, identifier) => {
+          const result = await perform('captions.locate', { seconds, identifier, generation: state.generation });
+          if (result) showCaptionLocation(result);
+        }} />
+        </div>
+      </div>
+    </div>
+    {notice && <aside className={`notification ${notice.error ? 'error' : ''}`} role={notice.error ? 'alert' : 'status'}><span>{notice.text}</span>{notice.key === 'updates' && updateEvent?.stage === 'available' && <Button onClick={() => setUpdateNotes(true)}>查看更新</Button>}{notice.key === 'updates' && updateEvent?.stage === 'ready' && <Button onClick={() => perform('updates.action', { action: 'install' })}>重启更新</Button>}{notice.key === 'updates' && ['checking', 'downloading', 'waiting'].includes(updateEvent?.stage) && <Button onClick={() => perform('updates.action', { action: updateEvent.stage === 'waiting' ? 'cancel_wait' : 'cancel' })}>{updateEvent.stage === 'waiting' ? '取消等待' : '取消'}</Button>}{notice.busy && <span className="notice-progress" role="progressbar" aria-label="正在处理"><i /></span>}{['preparation', 'preparation-result'].includes(notice.key || '') && <><Button onClick={() => { setSettingsCategory('模型管理'); setSettingsOpen(true); }}>查看准备</Button>{!state.preparing && state.preparation_recovery && <Button onClick={() => perform('models.retry')}>{state.preparation_recovery}</Button>}{state.preparing && <Button disabled={state.preparation_cancelling} onClick={() => perform('models.cancel')}>取消准备</Button>}</>}{notice.key === 'migration' && state.migrating && <Button onClick={() => perform('library.cancel_migration')}>取消迁移</Button>}<Button variant="quiet" aria-label="收起通知" onClick={() => { if (notice.key === 'preparation') setPreparationHidden(true); else if (notice.key === 'model-loading') setLoadingHidden(true); dismiss(notice.key!); }}>×</Button></aside>}
     {guidance && <Modal modal={false} title="准备本地模型" description="指定的模型尚未准备好。模型在本机运行，录音保存在你选择的位置。" open onClose={() => setGuidance(null)} actions={<>
       <Button onClick={() => setGuidance(null)}>稍后</Button><Button variant="primary" disabled={state.preparing || state.checking_models || !state.model_missing || state.model_missing.length > 0} onClick={() => setGuidance(null)}>开始使用</Button>
     </>}><h3>1  录音保存位置</h3><p>{data.root}</p><Button onClick={() => perform('library.migrate')}>更改保存位置…</Button>
       <h3>2  准备识别与翻译模型</h3><p>{data.options.downloads[0]?.[0]}{data.settings.translate ? ' · HY-MT2 1.8B Q4_K_M 翻译' : ''}</p>
       <p>{state.preparing ? '正在后台准备模型，可以先浏览应用。' : state.model_missing?.length === 0 ? '所需模型已就绪。' : '下载一次，之后可在本机使用。已有文件会复用。'}</p>
-      <Button disabled={state.preparing || busy} onClick={async () => { try { await prepareRecommended(data); setGuidance(null); setSettingsCategory('模型管理'); setSection('settings'); } catch (error) { setNotice({text:(error as Error).message,error:true}); } }}>{data.settings.translate ? '下载并使用推荐组合' : '下载并使用推荐识别模型'}</Button>
+      <Button disabled={state.preparing || busy} onClick={async () => { try { await prepareRecommended(data); setGuidance(null); setSettingsCategory('模型管理'); setSettingsOpen(true); } catch (error) { setNotice({text:(error as Error).message,error:true}); } }}>{data.settings.translate ? '下载并使用推荐组合' : '下载并使用推荐识别模型'}</Button>
     </Modal>}
     {state.save_error && <aside className="save-notification" role="alert"><span>保存失败，文字仍保留。</span><Button onClick={() => perform('recording.save')}>重试保存</Button><Button onClick={() => perform('recording.export', { recovery: true })}>备份全部文字</Button></aside>}
     {editor && <EditDialog title={editor.title} initial={editor.initial} onClose={() => setEditor(null)} onSave={editor.save} />}

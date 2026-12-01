@@ -48,6 +48,7 @@ export type RequestParams = {
   'knowledge.image': { identifier: string };
   'frontend.ready': Record<string, never>;
   'layout.sidebar': { width: number };
+  'layout.workspace': { view: 'chat' | 'recording' };
   'overlay.set': { font?: number | null; opacity?: number | null; bounds?: Record<string, unknown> | null };
   'path.diagnostics': Record<string, never>;
   'overlay.snapshot': Record<string, never>;
@@ -117,6 +118,7 @@ export type RequestResults = {
   'knowledge.image': string | null;
   'frontend.ready': unknown;
   'layout.sidebar': number;
+  'layout.workspace': unknown;
   'overlay.set': OverlayOptions;
   'path.diagnostics': unknown;
   'overlay.snapshot': { state: State | null; settings: Settings | null; rows: Caption[]; options: OverlayOptions };

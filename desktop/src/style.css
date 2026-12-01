@@ -40,7 +40,20 @@ h2 { font-size:21px; font-weight:600; margin:0 0 8px; }
 .app { height:100dvh; overflow:hidden; display:flex; flex-direction:column; }
 .titlebar { height:var(--titlebar-height); flex:none; -webkit-app-region:drag; display:flex; align-items:flex-start; padding:10px 16px 0; font-size:12px; user-select:none; }
 .darwin .titlebar { padding-left:88px; }.win32 .titlebar { padding-right:140px; }
-.page-stack { display:flex; flex:1; min-height:0; }.workspace-layout { min-height:0; flex:1; display:flex; gap:1px; }
+.workspace-shell,.page-stack,.workspace-layout,.conversation-pane,.inline-course { display:flex; flex:1; min-height:0; min-width:0; }
+.workspace-layout { gap:1px; }
+.workspace-rail { flex:0 0 48px; display:flex; flex-direction:column; align-items:center; gap:8px; padding-block:2px; border-inline-end:1px solid var(--border); }
+.workspace-rail .button { position:relative; display:grid; place-items:center; width:36px; height:36px; padding:0; color:var(--muted); }
+.workspace-rail .button[aria-current=page] { color:var(--text); background:var(--secondary-hover); }
+.workspace-rail .button[aria-current=page]::before { content:''; position:absolute; inset-inline-start:-5px; width:3px; height:16px; border-radius:2px; background:currentColor; }
+.titlebar:has(.workspace-recording-status) { align-items:center; padding-block:0; }
+.workspace-recording-status { display:flex; align-items:center; gap:8px; -webkit-app-region:no-drag; }
+.workspace-recording-status .button { display:grid; place-items:center; width:26px; min-height:26px; height:26px; padding:0; }
+.workspace-recording-status .button svg { width:16px; height:16px; }
+.conversation-welcome { flex:1; display:grid; align-content:center; justify-items:center; text-align:center; padding:24px; }
+.conversation-welcome p { color:var(--muted); margin:4px 0 20px; }
+.conversation-welcome .button + .button { margin-inline-start:8px; }
+.conversation-pane h1 { font-size:16px; margin:0; }
 .sidebar { width:clamp(180px,20vw,250px); min-width:0; overflow:hidden; transition:width 220ms var(--out-cubic); flex-shrink:0; padding:0 14px 14px; display:flex; flex-direction:column; gap:4px; }
 .brand { font-size:21px; font-weight:600; height:40px; display:flex; align-items:center; margin-bottom:6px; }
 .sidebar-action.button { width:100%; height:36px; min-height:36px; max-height:36px; flex-shrink:0; padding:0 8px; border:0; border-radius:8px; font-size:13px; font-weight:400; text-align:left; display:flex; align-items:center; gap:14px; margin:0; }

@@ -123,6 +123,19 @@ def test_sidebar_width_is_validated_and_persisted_without_changing_model_setting
     assert desktop.values == original
 
 
+@pytest.mark.p2
+def test_workspace_entry_for_empty_existing_and_explicit_preferences(desktop):
+    assert desktop.bootstrap()['layout']['workspace'] == 'chat'
+    desktop.library.create(desktop.library.ensure_default_folder()['id'], {}, '已有录音')
+    assert desktop.bootstrap()['layout']['workspace'] == 'recording'
+    desktop.set_workspace_view('chat')
+    with pytest.raises(ValueError, match='请选择'):
+        desktop.set_workspace_view('unknown')
+    assert desktop.bootstrap()['layout']['workspace'] == 'chat'
+    desktop.set_workspace_view('recording')
+    assert desktop.prefs.value('electron_workspace') == 'recording'
+
+
 @pytest.mark.p0
 def test_reveal_path_accepts_only_library_identifiers_without_switching_recording(desktop):
     desktop._create_recording(name='当前录音')

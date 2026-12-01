@@ -105,6 +105,16 @@ async function main() {
  // Wheel away from the current caption; return restores reading without a seek.
  const scroll=page.locator('.caption-scroll');await scroll.hover();await page.mouse.wheel(0,1500);
  const back=page.getByRole('button',{name:'返回播放位置并恢复跟随',exact:true});await back.waitFor();
+ const rail=page.getByRole('navigation',{name:'主页面'});
+ const readingPosition=await scroll.evaluate(node=>node.scrollTop);
+ await rail.getByRole('button',{name:'对话'}).click();
+ await page.getByRole('button',{name:'打开常规设置'}).click();
+ await page.getByRole('button',{name:/返回对话/}).click();
+ await rail.getByRole('button',{name:'工作台'}).click();
+ await back.waitFor();
+ assert.equal(await scroll.evaluate(node=>node.scrollTop),readingPosition);
+ assert.equal(media().length,2);
+ passed.push('Switching between chat, settings and the workbench preserves the manual caption position and running playback');
  const geometry=await back.boundingBox();assert.equal(geometry.width,40);assert.equal(geometry.height,40);
  const transport=await page.locator('.playback-group').boundingBox();assert(Math.abs(transport.y-geometry.y-geometry.height-16)<1);
  await page.screenshot({path:path.join(output,'return-caption.png')});

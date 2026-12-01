@@ -80,27 +80,23 @@ export function CourseChat({ jump, turns, eventSeq, notesVersion, attempt, draft
   useLayoutEffect(() => {
     const node = log.current;
     if (!node || !node.firstElementChild) return;
-    const observer = new ResizeObserver(() => {
-      if (follow.current) node.scrollTop = node.scrollHeight;
+    const positionLog = () => {
+      if (!node.clientHeight) return;
+      const answered = !attempt && latest && pendingQuestion.current === latest.question;
+      if (answered) pendingQuestion.current = null;
+      if (follow.current) {
+        const reply = answered && document.getElementById(`course-turn-${latest.id}`)?.querySelector('.chat-reply');
+        // If the answer arrived in the background, reveal its beginning on return.
+        if (reply) node.scrollTop += reply.getBoundingClientRect().top - node.getBoundingClientRect().top - 16;
+        else node.scrollTop = node.scrollHeight;
+      }
       follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 16;
       setAtEnd(follow.current);
-    });
+    };
+    positionLog();
+    const observer = new ResizeObserver(positionLog);
     observer.observe(node); observer.observe(node.firstElementChild);
     return () => observer.disconnect();
-  }, []);
-  useLayoutEffect(() => {
-    const node = log.current;
-    if (!node) return;
-    const answered = !attempt && latest && pendingQuestion.current === latest.question;
-    if (answered) pendingQuestion.current = null;
-    if (!follow.current) return;
-    const reply = answered && document.getElementById(`course-turn-${latest.id}`)?.querySelector('.chat-reply');
-    if (reply) {
-      // A completed answer arrives all at once. Keep its opening in view.
-      node.scrollTop += reply.getBoundingClientRect().top - node.getBoundingClientRect().top - 16;
-      follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 16;
-      setAtEnd(follow.current);
-    } else node.scrollTop = node.scrollHeight;
   }, [latest?.id, latest?.question, attempt]);
   useLayoutEffect(() => {
     const node = log.current, target = jump && document.getElementById(`course-turn-${jump.id}`);
@@ -120,6 +116,7 @@ export function CourseChat({ jump, turns, eventSeq, notesVersion, attempt, draft
     <div className="chat-scroll" role="log" aria-label="本次录音的对话" aria-live="polite" tabIndex={0} ref={log}
       onScroll={event => {
         const node = event.currentTarget;
+        if (!node.clientHeight) return;
         follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 16;
         setAtEnd(follow.current);
       }}>

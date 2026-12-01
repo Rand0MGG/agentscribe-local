@@ -84,10 +84,10 @@ git diff --check
 | `npm ci`、`npx install-electron --no`、`npm run build` | 锁定依赖与 Electron、TypeScript/Vite 构建；Python 路径见上文 |
 | `npm test` | 原生窗口基础流程、平台与辅助进程退出、IPC；需要登录图形会话 |
 | `npm --prefix dsh test` | 用 Electron Node 模式在隔离目录运行构建后的 DSH，核对模型、工具、后续回合与异常退出。模型回复为测试输入。 |
-| `npm run test:course-chat` | 使用安装了 `.[knowledge]` 的 Python，通过真实课程窗口验证连续对话、取消后追问、笔记页独立提问与重开恢复；课程资料和模型回复使用测试样本。 |
+| `npm run test:course-chat` | 用装有 `.[knowledge]` 的 Python 在主窗口和独立课程窗口验证连续对话、取消后追问、笔记页独立提问、草稿保留、引用跳转和重启入口。课程资料和模型回复使用测试样本。 |
 | `npm run test:api-connections` | 用隔离配置、测试凭据与回环模型接口验证 Electron 中的连接管理、同名模型选择和持久化。 |
 | `npm run test:chain` | renderer→preload→IPC→DesktopService→共享后台的真实回执；下载/云端使用执行边界替身 |
-| `npm run test:interaction` | 菜单、编辑、搜索、字幕修订/交接、650 条历史回放定位；不输出音频 |
+| `npm run test:interaction` | 菜单、编辑、搜索、字幕修订和 650 条历史回放定位，覆盖切页后的阅读位置、回放连续性和模拟采集状态。 |
 | `npm run test:audio-adapter` | 正式音频 preload 的无设备适配器：迟到就绪、暂停/定位、失败和释放 |
 | `npm run test:migration` | 历史迁移交互对照；正式入口始终是 Electron |
 | `npm run components` | 按需组件演示，不能替代正式流程验收 |
