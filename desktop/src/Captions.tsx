@@ -5,7 +5,7 @@ import { Button, Tip } from './components';
 import { clock, type Page, type State, type Caption, type Interaction } from './types';
 
 export function Captions({ seekRevision = 0, visible = true, page, state, position, onPage, onSeek, locate, onFollow, summary, interaction = { doubleClickInterval: 500, dragDistance: 10 } }: {
-  seekRevision?: number; visible?: boolean; page: Page; state: State; position: number; onPage: (start?: number) => void;
+  seekRevision?: number; visible?: boolean; page: Page; state: State; position: number; onPage: (start?: number) => Promise<boolean>;
   onSeek: (milliseconds: number) => void; locate: number | null;
   onFollow: (value: boolean) => void;
   summary?: ReactNode; interaction?: Interaction;
@@ -24,6 +24,7 @@ export function Captions({ seekRevision = 0, visible = true, page, state, positi
   const [focusedCaption, setFocusedCaption] = useState<number | null>(null);
   // Reuse existing card/text nodes while projecting local ASR edits into them.
   const rows = page.rows;
+  const atTail = page.start + rows.length === page.total;
   const projection = projectCaptionRows(rows, state.preview);
   const playable = projection.views.filter(row => !row.hidden).map(row => row.caption.id);
   const keyboardCaption = [focusedCaption, locate, playing, playable[0]].find(id => id != null && playable.includes(id));
@@ -50,7 +51,7 @@ export function Captions({ seekRevision = 0, visible = true, page, state, positi
     } else if (!active && state.has_audio && position >= 0 && page.rows.length) {
       setReturnDirection(position < page.rows[0].start * 1000 ? -1 : position >= page.rows.at(-1)!.end * 1000 ? 1 : 0);
     } else if (!active && state.has_audio) setReturnDirection(0);
-    else setReturnDirection(area.scrollHeight - area.scrollTop - area.clientHeight > 3 || page.start + page.rows.length < page.total ? 1 : 0);
+    else setReturnDirection(area.scrollHeight - area.scrollTop - area.clientHeight > 3 || !atTail ? 1 : 0);
   }
   function remember() {
     const area = container.current;
@@ -89,6 +90,17 @@ export function Captions({ seekRevision = 0, visible = true, page, state, positi
     followFrame.current = requestAnimationFrame(step);
   }
   function stopFollowing() { following.current = false; onFollow(false); setFollow(false); cancelAnimationFrame(followFrame.current); followFrame.current = 0; remember(); updateReturnIndicator(); }
+  async function returnToTarget() {
+    humanScroll.current = false;
+    if (active && !await onPage()) return;
+    playbackOffset.current = null;
+    anchor.current = null;
+    following.current = true;
+    onFollow(true);
+    setFollow(true);
+    container.current?.focus({preventScroll:true});
+    requestAnimationFrame(followTarget);
+  }
   useEffect(() => {
     following.current = true; setFollow(true); anchor.current = null; playbackOffset.current = null; previousPlaying.current = undefined;
     humanScroll.current = false; pointer.current = null; lastPlaying.current = undefined; forceSeek.current = false; clearTimeout(clickTimer.current);
@@ -185,12 +197,12 @@ export function Captions({ seekRevision = 0, visible = true, page, state, positi
       if (!following.current) remember();
       updateReturnIndicator();
       if (!humanScroll.current || !container.current) return;
-      if (active && container.current.scrollHeight - container.current.scrollTop - container.current.clientHeight < 3) {
+      if (active && atTail && !following.current && container.current.scrollHeight - container.current.scrollTop - container.current.clientHeight < 3) {
         following.current = true; setFollow(true); onFollow(true);
       }
     }}>
     <div className="caption-body" ref={body}>
-      {active && page.start > 0 && <Button variant="quiet" onClick={() => { stopFollowing(); onPage(Math.max(0, page.start - 200)); }}>较早的字幕</Button>}
+      {active && page.start > 0 && <Button variant="quiet" onClick={() => { humanScroll.current = false; stopFollowing(); onPage(Math.max(0, page.start - 200)); }}>较早的字幕</Button>}
       {!rows.length && !state.preview && (summary || <div className="empty"><div>{active ? state.failure || state.capture?.waiting || (state.state === 'PAUSED' ? '已暂停聆听' : state.status) : '无内容'}</div></div>)}
       {projection.views.map(({caption: row, hidden, drafting}) => <article key={row.id} data-caption={row.id} hidden={hidden} className={`caption ${playing === row.id && !active ? 'playing' : ''} ${locate === row.id ? 'located' : ''}`}>
         <div className="timestamp">{clock(row.start).slice(row.start >= 3600 ? 0 : 3)}{drafting ? ' · 实时原文' : row.final ? ' · 已定稿' : ' · 优化中'}
@@ -212,9 +224,9 @@ export function Captions({ seekRevision = 0, visible = true, page, state, positi
         {(row.error || row.translation && !['译文已定稿', '已保存译文'].includes(row.translation_status)) && <p className={`caption-status ${row.error ? 'error' : ''}`}>{row.error || row.translation_status}</p>}
       </article>)}
       {extra.map(row => <article key={row.id ?? 'new'} className="caption preview"><div className="timestamp">{clock(row.start).slice(row.start >= 3600 ? 0 : 3)} · 实时原文</div><p lang={state.caption_languages?.source || ''} className="source draft"><CaptionText text={row.source} animate={false} /></p></article>)}
-      {active && page.start + page.rows.length < page.total && <Button variant="quiet" onClick={() => { stopFollowing(); onPage(page.start + 200); }}>较新的字幕</Button>}
+      {active && !atTail && <Button variant="quiet" onClick={() => { humanScroll.current = false; stopFollowing(); onPage(page.start + 200); }}>较新的字幕</Button>}
     </div>
-  </div>{!follow && returnDirection !== 0 && <Tip label={active ? '回到最新字幕' : `返回播放位置（${returnDirection < 0 ? '上方' : '下方'}）`}><Button className="return-caption" style={{bottom:returnBottom}} aria-label={active ? '回到最新字幕并恢复自动跟随' : '返回播放位置并恢复跟随'} onClick={() => { humanScroll.current = false; playbackOffset.current = null; anchor.current = null; following.current = true; onFollow(true); setFollow(true); onPage(); requestAnimationFrame(followTarget); }}>
+  </div>{!follow && returnDirection !== 0 && <Tip label={active ? '回到最新字幕' : `返回播放位置（${returnDirection < 0 ? '上方' : '下方'}）`}><Button className="return-caption" style={{bottom:returnBottom}} aria-label={active ? '回到最新字幕并恢复自动跟随' : '返回播放位置并恢复跟随'} onClick={returnToTarget}>
     <svg aria-hidden="true" width="38" height="38" viewBox="0 0 40 40" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" style={{transform:returnDirection < 0 ? 'rotate(180deg)' : undefined}}><path d="M20 12v15m-6-6 6 6 6-6" /></svg>
   </Button></Tip>}</div>;
 }
