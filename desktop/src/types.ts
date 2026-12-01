@@ -44,11 +44,13 @@ export type UpdateEvent = { stage?: string; text?: string; releasing?: boolean; 
 export type ConversationTurn = {
   id: string; session_id: string; course_id: string; question: string; answer: string; activity?: string[];
   refs: { id: string; quote: string }[]; sources: Record<string, unknown>;
-  event_seq: number; notes_version: number;
+  event_seq: number; notes_version: number; trajectory_count?: number;
 };
+export type TrajectoryMarker = { session_id: string; course_id: string; turn_id: string; count: number; request?: string };
 export type KnowledgeEvent = { type: string; course_folder_id?: string; course?: { id: string; terms?: Term[]; documents?: unknown[] };
   manifest?: { session_id?: string }; reading_coverage?: Record<string, { read: number; total: number }>;
   material_error?: string; pending?: unknown[]; busy?: boolean; event_seq?: number; notes_version?: number; conversation?: ConversationTurn[];
+  active_trajectory?: TrajectoryMarker | null;
   course_id: string; request?: string; requests?: number; uncertain?: boolean; tokens_or_reserved?: number; message?: string; [key: string]: unknown };
 export type EventData = {
   'api-connections': APIConnectionsView;

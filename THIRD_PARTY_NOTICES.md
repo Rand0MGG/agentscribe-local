@@ -37,6 +37,7 @@ No model weights are distributed in this repository. Dependency and model licens
 The `knowledge` extra installs SDK/parser/credential libraries into the desktop environment; no new model weights are bundled. Installed metadata checked on 2026-10-08 identifies:
 
 - DeepSeek Harness and Cordis: https://github.com/deepseek-ai/deepseek-harness — the Electron desktop payload includes the JavaScript agent loop and its selected services for course questions, conversations and post-class note review. The build pins the components in `desktop/dsh/package-lock.json` and ships the bundled package inventory and license texts in `desktop/dist/dsh-licenses/`.
+- The course trajectory viewer uses the official DSH 0.2.2-rc.5 React view, event projection and UI primitives under MIT. Its browser dependencies are pinned in `desktop/package-lock.json`. Both desktop packages include their production dependency license files under the Electron payload's `Licenses/` directory. The KaTeX fonts carry the SIL Open Font License 1.1, reproduced with the fonts' copyright notices in `Licenses/katex/KaTeX-fonts-OFL.txt`.
 - langchain-deepseek, langchain-openai and langchain-core: https://github.com/langchain-ai/langchain — MIT.
 - pypdf 6.19.0: https://github.com/py-pdf/pypdf — BSD-3-Clause.
 - keyring 25.7.0: https://github.com/jaraco/keyring — MIT.

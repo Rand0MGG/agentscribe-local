@@ -1,5 +1,6 @@
 """Course-owned DSH transport. Only Python reads credentials, sources, or contacts the model."""
 import asyncio
+import base64
 import json
 import os
 import subprocess
@@ -22,6 +23,9 @@ from .schemas import agent_content, fingerprint
 
 TURN_TIMEOUT_SECONDS = 120
 HISTORY_BYTES = 3500
+# The helper caps each model RPC at 2 MiB. Native settlements may copy its
+# content into both the committed message and the timed stream.
+MAX_TRAJECTORY_EVENT_BYTES = 12 * 1024 * 1024
 
 
 def host_script():
@@ -57,16 +61,95 @@ def _provider_transcript(messages, replies):
             ids = tuple(call['id'] for call in message['tool_calls'])
             if ids not in replies:
                 raise ValueError('课程工具回执与模型调用不一致，请重新提问。')
-            transcript.append(replies[ids])
+            reply = replies[ids]
+            if reply.additional_kwargs.get('tool_calls'):
+                # Prioritize the original wire calls over the Chat SDK's normalized/regrouped lists.
+                reply = reply.model_copy(update={'tool_calls': [], 'invalid_tool_calls': []})
+            transcript.append(reply)
+        elif message.get('role') == 'tool':
+            # The SDK expects a text receipt. DSH's diagnostic marker stays local to compaction.
+            transcript.append({key: message[key] for key in ('role', 'tool_call_id', 'content')})
         else:
             transcript.append(message)
     return transcript
+
+
+def _dsh_calls(response):
+    # Responses retains the original order, provider call IDs and argument strings in its
+    # function_call blocks. Only these fields cross into DSH; replay uses the original AIMessage.
+    if isinstance(response.content, list):
+        calls = [{'id': row.get('call_id'), 'type': 'function',
+                  'function': {'name': row.get('name'), 'arguments': row.get('arguments')}}
+                 for row in response.content if isinstance(row, dict) and row.get('type') == 'function_call']
+        if calls:
+            return calls
+    if raw := response.additional_kwargs.get('tool_calls'):
+        return [{'id': call['id'], 'type': 'function',
+                 'function': {key: call['function'][key] for key in ('name', 'arguments')}} for call in raw]
+    # One homogeneous SDK list remains in order. Malformed argument strings are passed
+    # unchanged so the native executor can return INVALID_ARGS without executing them in Python.
+    if response.tool_calls and response.invalid_tool_calls:
+        raise ValueError('模型调用的原始次序不可核对，本轮已停止，请重新提问。')
+    return [{'id': call['id'], 'type': 'function',
+             'function': {'name': call['name'], 'arguments': (call['args'] if call['type'] == 'invalid_tool_call'
+                                                             else json.dumps(call['args'], ensure_ascii=False))}}
+            for call in [*response.tool_calls, *response.invalid_tool_calls]]
+
+
+def _rejected_tool_arguments(exc):
+    """Classify the SDK's local decode failure without displaying the provider body."""
+    from pydantic import ValidationError
+    if isinstance(exc, ValidationError) and any(
+        error['loc'][:1] == ('tool_calls',) and error['loc'][-1:] == ('args',)
+        for error in exc.errors(include_input=False, include_context=False)
+    ):
+        return True
+    response = getattr(exc, 'response', None)
+    if response is None or not response.is_success:
+        return False
+    try:
+        body = response.json()
+    except ValueError:
+        return False
+    items = body.get('output') if isinstance(body, dict) else None
+    return isinstance(items, list) and any(
+        isinstance(item, dict) and item.get('type') == 'function_call' and not isinstance(item.get('arguments'), str)
+        for item in items
+    )
 
 
 def _input_bytes(messages, tools):
     from langchain_core.messages import convert_to_messages
     serialized = [message.model_dump() for message in convert_to_messages(messages)]
     return request_size([[serialized], tools])[0]
+
+
+def _dsh_usage(response):
+    """DSH counts uncached and cached input separately. Never disclose provider metadata."""
+    usage = response.usage_metadata
+    if not usage:
+        return None
+    raw = response.response_metadata.get('token_usage')
+    if isinstance(raw, dict) and (raw.get('prompt_tokens') is None or raw.get('completion_tokens') is None):
+        return None  # The SDK can fill absent Chat Completions counters with zero.
+    prompt, output = usage.get('input_tokens'), usage.get('output_tokens')
+    if type(prompt) is not int or type(output) is not int or min(prompt, output) < 0:
+        return None
+    result = {'inputTokens': prompt, 'outputTokens': output}
+    inputs = usage.get('input_token_details') or {}
+    outputs = usage.get('output_token_details') or {}
+    for details, suffix, key in ((inputs, 'cache_read', 'cacheReadTokens'),
+                                 (inputs, 'cache_creation', 'cacheWriteTokens'),
+                                 (outputs, 'reasoning', 'reasoningTokens')):
+        counts = [details[name] for name in (suffix, 'priority_' + suffix, 'flex_' + suffix) if name in details]
+        if counts and all(type(value) is int and value >= 0 for value in counts):
+            result[key] = sum(counts)
+    result['inputTokens'] -= result.get('cacheReadTokens', 0) + result.get('cacheWriteTokens', 0)
+    if result['inputTokens'] < 0:
+        return None
+    if usage.get('total_tokens') == prompt + output:
+        result['totalTokens'] = prompt + output
+    return result
 
 
 def _summary_pairs(history, system, tail, tools):
@@ -95,6 +178,7 @@ async def _summarize_history(service, messages, headers, on_activity):
     model = service.model.bind(extra_headers=headers)
     remaining = '\n'.join(json.dumps(m, ensure_ascii=False) for m in messages)
     summary = ''
+    usages = []
     while remaining:
         if service.budget.calls + 1 >= service.budget.max_requests:
             raise ValueError('对话摘要和最终回答所需的请求次数超出本轮预算，请使用单次提问。')
@@ -120,31 +204,39 @@ async def _summarize_history(service, messages, headers, on_activity):
         if on_activity:
             on_activity('model')
         response = await model.ainvoke([*prefix, ('user', remaining[:count])])
+        usages.append(_dsh_usage(response))
         require_complete_response(response)
         summary = final_response_text(response).strip()
-        if not summary or response.tool_calls or response.invalid_tool_calls:
+        if not summary or _dsh_calls(response):
             raise ValueError('模型未返回有效的对话摘要，请重新提问。')
         remaining = remaining[count:]
-    return {'role': 'assistant', 'content': summary}
+    value = {'role': 'assistant', 'content': summary}
+    if usages and all(usages):
+        # DSH sees one compaction stream even when the course budget split its input.
+        value['usage'] = {key: sum(row[key] for row in usages) for key in usages[0]
+                          if all(key in row for row in usages)}
+    return value
 
 
 def _tool_evidence(messages):
     """Keep queries with their results so compaction does not send the model back to the same search."""
     calls, seen, results = {}, set(), []
-    new_evidence = False
+    has_new_result = False
     for message in messages:
         if message['role'] == 'assistant' and message.get('tool_calls'):
-            new_evidence = False
+            has_new_result = False
             for call in message['tool_calls']:
                 calls[call['id']] = call['function']
         elif message['role'] == 'tool':
             tool = calls[message['tool_call_id']]
             body = message['content']
-            outcome = (tool['name'], body)
-            new_evidence = new_evidence or outcome not in seen
+            diagnostic = message.get('is_error') is True
+            outcome = (tool['name'], diagnostic, body)
+            has_new_result = has_new_result or outcome not in seen
             seen.add(outcome)
-            results.append(f"{tool['name']}({tool['arguments']})\n{body}")
-    return results, new_evidence
+            label = 'Tool diagnostic; correct the arguments. Not course evidence.\n' if diagnostic else ''
+            results.append(f"{label}{tool['name']}({tool['arguments']})\n{body}")
+    return results, has_new_result
 
 
 def _compact_request(system, history, job, results, page_message, tools):
@@ -193,7 +285,7 @@ def _compact_request(system, history, job, results, page_message, tools):
     return messages
 
 
-async def run_course_agent(service, job, turns=(), *, on_activity=None):
+async def run_course_agent(service, job, turns=(), *, on_activity=None, on_trajectory=None):
     from langchain_core.utils.function_calling import convert_to_openai_tool
     from langsmith import tracing_context
     from pydantic import ValidationError
@@ -249,10 +341,26 @@ async def run_course_agent(service, job, turns=(), *, on_activity=None):
         with tracing_context(enabled=False):
             async with asyncio.timeout(TURN_TIMEOUT_SECONDS):
                 await send({'type': 'run', 'messages': [*history, question], 'system': system, 'tools': schemas,
-                            'summaryPairs': summary_pairs})
+                            'summaryPairs': summary_pairs, 'model': service.model_id,
+                            'trajectory': on_trajectory is not None})
+                event_bytes = bytearray()
                 while line := await process.stdout.readline():
                     event = json.loads(line)
                     kind = event.get('type')
+                    if event_bytes and kind != 'trajectory-part':
+                        raise ValueError('课程轨迹分片不完整，请重新提问。')
+                    if kind in ('trajectory', 'trajectory-part') and on_trajectory is not None:
+                        if kind == 'trajectory-part':
+                            event_bytes.extend(base64.b64decode(event['base64'], validate=True))
+                            if len(event_bytes) > MAX_TRAJECTORY_EVENT_BYTES:
+                                raise ValueError('课程轨迹事件超过传输上限。')
+                            if not event['last']:
+                                continue
+                            on_trajectory(json.loads(event_bytes))
+                            event_bytes.clear()
+                        else:
+                            on_trajectory(event['event'])
+                        continue
                     if kind == 'done':
                         try:
                             result = schema.model_validate_json(event['text']).model_dump()
@@ -285,32 +393,33 @@ async def run_course_agent(service, job, turns=(), *, on_activity=None):
                                     raise
                                 compact = True
                         if compact:
-                            results, new_evidence = _tool_evidence(event['messages'])
-                            can_continue = new_evidence and service.budget.calls + 1 < service.budget.max_requests
+                            results, has_new_result = _tool_evidence(event['messages'])
+                            can_continue = has_new_result and service.budget.calls + 1 < service.budget.max_requests
                             tools = provider_tools if can_continue else []
                             request = _compact_request(system, history, job, results, page_message, tools)
                             responder = model if can_continue else service.model.bind(extra_headers=headers)
                             response = await responder.ainvoke(request)
-                            if not can_continue and response.tool_calls:
+                            if not can_continue and _dsh_calls(response):
                                 raise ValueError('模型未能在本轮预算内完成回答，请缩小问题范围。')
                         if not organize:
                             page_message = None
                         require_complete_response(response)
-                        if response.invalid_tool_calls or any(call['name'] not in functions for call in response.tool_calls):
+                        calls = _dsh_calls(response)
+                        if any(call['function']['name'] not in functions or not isinstance(call['function']['arguments'], str)
+                               for call in calls):
                             raise ValueError('模型请求了无效或未授权的工具，本轮已停止，请重新提问。')
-                        if response.tool_calls:
-                            # Stateless Responses requests need the original reasoning and function-call
-                            # items on the next request. Only the executable calls cross into DSH.
-                            ids = tuple(call['id'] for call in response.tool_calls)
-                            if not all(ids) or len(set(ids)) != len(ids) or ids in replies:
+                        if calls:
+                            ids = tuple(call['id'] for call in calls)
+                            if (not all(isinstance(identifier, str) and identifier for identifier in ids)
+                                    or len(set(ids)) != len(ids) or any(set(ids).intersection(prior) for prior in replies)):
                                 raise ValueError('课程模型返回无效的工具调用标识，请重新提问。')
                             replies[ids] = response
-                            value = {'role': 'assistant', 'content': '', 'tool_calls': [
-                                {'type': 'function', 'id': call['id'], 'function': {'name': call['name'],
-                                 'arguments': json.dumps(call['args'], ensure_ascii=False)}}
-                                for call in response.tool_calls]}
+                            value = {'role': 'assistant', 'content': '', 'tool_calls': calls}
                         else:
                             value = {'role': 'assistant', 'content': final_response_text(response)}
+                        usage = _dsh_usage(response)
+                        if usage is not None:
+                            value['usage'] = usage
                     elif kind == 'tool' and event.get('name') in functions:
                         if on_activity:
                             on_activity(event['name'])
@@ -321,6 +430,10 @@ async def run_course_agent(service, job, turns=(), *, on_activity=None):
                         raise ValueError('课程对话引擎未能完成此轮请求，请重新提问或修复桌面组件。')
                     await send({'type': 'result', 'id': event['id'], 'value': value})
                 raise ValueError('课程对话后台意外退出，请重新提问或修复桌面组件。')
+    except (AttributeError, TypeError, ValidationError) as exc:
+        if _rejected_tool_arguments(exc):
+            raise ValueError('模型返回的工具参数必须是 JSON 对象，本轮已停止。请重新提问。') from None
+        raise
     except TimeoutError:
         raise ValueError('课程对话超时，已停止本轮。请检查网络或缩小问题范围后重试。') from None
     except (BrokenPipeError, ConnectionResetError):

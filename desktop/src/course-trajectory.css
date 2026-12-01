@@ -1,0 +1,73 @@
+.course-trajectory-view {
+  flex: 1;
+  min-height: 0;
+  height: 100%;
+  width: 100%;
+  --dsh-composer-height: 0px;
+  --dsw-font-family: system-ui, sans-serif;
+  --dsw-font-xs-13: 13px/1.5 system-ui, sans-serif;
+  --dsw-font-xs-strong-13: 600 13px/1.5 system-ui, sans-serif;
+  --dsw-font-xxs-12: 12px/1.5 system-ui, sans-serif;
+  --dsw-font-xxxs-11: 11px/1.5 system-ui, sans-serif;
+  --dsw-radius-xs: 3px;
+  --dsw-radius-sm: 5px;
+  --dsw-radius-md: 8px;
+  --dsw-radius-lg: 12px;
+  --dsw-alias-bg-base: var(--surface);
+  --dsw-alias-bg-layer-1: var(--surface);
+  --dsw-alias-bg-layer-2: var(--control);
+  --dsw-alias-bg-layer-3: var(--glass);
+  --dsw-alias-bg-module-platform: var(--surface);
+  --dsw-specific-sidebar-fill: var(--control);
+  --dsw-alias-label-primary: var(--text);
+  --dsw-alias-label-secondary: var(--muted);
+  --dsw-alias-label-tertiary: var(--muted);
+  --dsw-alias-label-caption: var(--muted);
+  --dsw-alias-label-dimmed: var(--disabled);
+  --dsw-alias-border-l1: var(--border);
+  --dsw-alias-border-l2: var(--border);
+  --dsw-alias-border-l2-darkmode-thin: var(--border);
+  --dsw-alias-border-l3: var(--border);
+  --dsw-alias-border-l4: var(--focus);
+  --dsw-alias-button-ghost-active-fill: var(--pressed);
+  --dsw-alias-interactive-bg-active: var(--selected);
+  --dsw-alias-interactive-bg-hover: var(--hover);
+  --dsw-alias-scrollbar-bg-l2: var(--disabled);
+  --dsw-alias-scrollbar-hover-l2: var(--muted);
+  --dsw-alias-brand-primary-new-colorprimary-new-color: var(--primary);
+  --dsw-alias-markdown-citation: var(--accent);
+  --dsw-alias-markdown-code-block: var(--control);
+  --dsw-alias-trajectory-accent: light-dark(#366bbc, #8bb6ff);
+  --dsw-alias-state-business-primary: var(--dsw-alias-trajectory-accent);
+  --dsw-alias-state-business-tertiary: color-mix(in srgb, var(--dsw-alias-trajectory-accent) 14%, var(--surface));
+  --dsw-alias-state-error-primary: var(--error);
+  --dsw-alias-state-error-secondary: color-mix(in srgb, var(--error) 20%, var(--surface));
+  --dsw-alias-state-success-primary: light-dark(#227447, #73bd93);
+  --dsw-alias-state-success-tertiary: color-mix(in srgb, var(--dsw-alias-state-success-primary) 15%, var(--surface));
+  --dsw-alias-state-warn-label: var(--warning);
+  --dsw-alias-state-warn-tertiary: color-mix(in srgb, var(--warning) 15%, var(--surface));
+  --dsw-elevation-panel: var(--shadow);
+  --dsw-focus-ring-color: var(--focus);
+  --dsw-focus-ring-width: 2px;
+}
+
+.course-receipt-sources {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  max-height: 22%;
+  overflow: auto;
+  padding: 6px 8px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+}
+.course-receipt-sources > span { color: var(--muted); }
+.course-receipt-sources .button {
+  max-width: 100%;
+  min-height: 26px;
+  font-size: inherit;
+  text-align: start;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}

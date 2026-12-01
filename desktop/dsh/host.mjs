@@ -11,6 +11,7 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import TokenMeter from '@deepseek-ai/dsh-token-meter';
 import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native';
 import ToolRegistry from '@deepseek-ai/dsh-tools';
+import {registerCourseTool} from './course-tools.mjs';
 
 // A scoped history may contain twenty complete Unicode answers before condensation.
 const MAX_FRAME = 2 * 1024 * 1024;
@@ -37,19 +38,34 @@ function emit(message) {
   process.stdout.write(line + '\n');
 }
 
+function emitTrajectory(event) {
+  const json = JSON.stringify(event);
+  if (Buffer.byteLength(json) + 32 <= MAX_FRAME) {
+    process.stdout.write('{"type":"trajectory","event":' + json + '}\n');
+    return;
+  }
+  // A native assistant settlement contains both its message and the timed stream.
+  // Even when each model RPC fits in one frame, the combined event can be larger.
+  const bytes = Buffer.from(json);
+  const size = MAX_FRAME / 2;
+  for (let offset = 0; offset < bytes.length; offset += size) {
+    const part = bytes.subarray(offset, offset + size);
+    emit({type: 'trajectory-part', base64: part.toString('base64'), last: offset + part.length === bytes.length});
+  }
+}
+
 function textOf(blocks) {
   return blocks.filter(block => block.type === 'text').map(block => block.text).join('');
 }
-
-const courseRoute = {provider: 'course', model: 'course'};
 
 function userMessage(text) {
   return createUserMessage({content: [{type: 'text', text}], source: {kind: 'user'}});
 }
 
-function historySeed(sessionId, system, history) {
+function historySeed(sessionId, system, history, courseRoute) {
   if (!history.length) return undefined;
-  // SQLite supplies validated question/answer pairs. Raw tool traces and provider streams were never saved.
+  // SQLite restores only validated Q&A pairs into model context. The separately
+  // stored native trajectories are for inspection and never seed a later turn.
   const events = [];
   const append = {surfaceOp: 'append'};
   for (let index = 0; index < history.length; index += 2) {
@@ -69,7 +85,8 @@ function historySeed(sessionId, system, history) {
 
 function modelMessage(message) {
   if (message.role === 'tool') {
-    return {role: 'tool', tool_call_id: message.toolCallId, content: textOf(message.content)};
+    return {role: 'tool', tool_call_id: message.toolCallId, content: textOf(message.content),
+      ...(message.isError ? {is_error: true} : {})};
   }
   const value = {role: message.role, content: textOf(message.content)};
   const calls = message.content.filter(block => block.type === 'tool-call');
@@ -86,10 +103,12 @@ async function run(input, rpc) {
   const summaryPairs = input.summaryPairs ?? 0;
   if (input.type !== 'run' || !Array.isArray(messages) || messages.at(-1)?.role !== 'user' ||
       !Number.isSafeInteger(summaryPairs) || summaryPairs < 0 || 2 * summaryPairs >= messages.length ||
+      (input.model !== undefined && (typeof input.model !== 'string' || !input.model.trim())) ||
       !messages.every((m, index) => m?.role === (index % 2 ? 'assistant' : 'user') && typeof m.content === 'string') ||
       typeof input.system !== 'string' || !Array.isArray(input.tools)) {
     throw new Error('课程对话输入无效。');
   }
+  const courseRoute = {provider: 'course', model: input.model ?? 'course'};
   let steps = 0;
   class CourseModel extends LlmAdapter {
     async *stream(request) {
@@ -113,6 +132,7 @@ async function run(input, rpc) {
         yield {type: 'block-start', index, blockType: block.type};
         yield {type: 'block-end', index, block};
       }
+      if (reply.usage) yield {type: 'usage', usage: reply.usage};
       yield {type: 'finish', reason: {kind: reply.tool_calls?.length ? 'tool-calls' : 'stop'}};
     }
   }
@@ -142,23 +162,16 @@ async function run(input, rpc) {
     }
     ctx.llm.registerAdapter(['course'], new CourseModel());
     ctx.systemPrompt.section({name: 'course-policy', order: 0, text: input.system, complete: true});
-    for (const schema of input.tools) {
-      ctx.tools.register({
-        name: schema.name, description: schema.description, parameters: schema.parameters,
-        output: {schema: {type: 'string'}, render: (_args, value) => [{type: 'text', text: value}]},
-        async execute(args) {
-          const result = await rpc('tool', {name: schema.name, arguments: args});
-          return typeof result === 'string' ? result : JSON.stringify(result);
-        },
-      });
-    }
+    for (const schema of input.tools) registerCourseTool(ctx.tools, schema, rpc);
     const sessionId = randomUUID();
     handle = await ctx.agents.create({sessionId, agentOptions: courseRoute,
-      seed: historySeed(sessionId, input.system, messages.slice(0, -1))});
+      seed: historySeed(sessionId, input.system, messages.slice(0, -1), courseRoute)});
     const {agent} = handle;
     let endReason;
     ctx.on('session/event', (session, event) => {
-      if (session === agent.session && event.type === 'turn/end') endReason = event.data.reason.kind;
+      if (session !== agent.session) return;
+      if (event.type === 'turn/end') endReason = event.data.reason.kind;
+      if (input.trajectory === true) emitTrajectory(event);
     });
     agent.followup(userMessage(messages.at(-1).content));
     await agent.whenIdle();

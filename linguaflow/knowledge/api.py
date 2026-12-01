@@ -3,6 +3,7 @@ import asyncio
 import base64
 import json
 import re
+from copy import deepcopy
 from functools import lru_cache
 from typing import Literal
 
@@ -185,6 +186,37 @@ class RequestBudget:
         return BudgetCallback()
 
 
+@lru_cache(maxsize=2)
+def _ordered_chat_client(sdk_client):
+    """Retain ordered wire arguments before the Chat SDK groups calls or coerces empty scalars."""
+    class OrderedChatClient(sdk_client):
+        def _create_chat_result(self, response, generation_info=None):
+            choices = response.get('choices') if isinstance(response, dict) else getattr(response, 'choices', None)
+            ordered = []
+            sdk_response = response
+            for index, choice in enumerate(choices or []):
+                calls = ((choice['message'].get('tool_calls') or []) if isinstance(choice, dict)
+                         else [call.model_dump(exclude_none=True, warnings=False) for call in choice.message.tool_calls or []])
+                ordered.append(calls)
+                # A non-object JSON value cannot enter LangChain's typed ToolCall. Leave
+                # this batch to DSH, keeping the provider message/usage/reasoning intact.
+                if any(not isinstance(call.get('function', {}).get('arguments'), str) for call in calls):
+                    raise ValueError('模型返回的工具参数格式无效，本轮已停止。请重新提问。')
+                if any(not call['function']['arguments'].lstrip().startswith('{') for call in calls):
+                    if sdk_response is response:
+                        sdk_response = deepcopy(response)
+                    if isinstance(sdk_response, dict):
+                        sdk_response['choices'][index]['message']['tool_calls'] = []
+                    else:
+                        sdk_response.choices[index].message.tool_calls = []
+            result = super()._create_chat_result(sdk_response, generation_info)
+            for calls, generation in zip(ordered, result.generations):
+                if calls:
+                    generation.message.additional_kwargs['tool_calls'] = calls
+            return result
+    return OrderedChatClient
+
+
 class CourseModelService:
     def __init__(self, route=LEGACY_ROUTE, notify=lambda value: None, model=None, before_request=None,
                  before_image_request=None, page_count=0, images_enabled=False, resolve=None):
@@ -217,6 +249,8 @@ class CourseModelService:
                     options.update(store=False, include=['reasoning.encrypted_content'], output_version='responses/v1')
             else:
                 raise ValueError('所选连接的 API 协议不受支持，请在 API 管理中检查。')
+            if not self.uses_responses:
+                client = _ordered_chat_client(client)
             transport = dict(timeout=30, follow_redirects=False, trust_env=not is_loopback_endpoint(route.base_url))
             self.http = httpx.AsyncClient(**transport)
             model = client(model=route.model, api_key=route.api_key, max_retries=0, timeout=30,
@@ -227,6 +261,7 @@ class CourseModelService:
             model = model.model_copy(update={'callbacks': [*(model.callbacks or []),
                 self.budget.callback(before_request, before_image_request)]})
         self.model = model
+        self.model_id = route.model
         self.supports_images = ((route.provider == 'deepseek' and route.model == DEFAULT_TEXT_MODEL
                                 and route.base_url == LEGACY_ROUTE.base_url) or
             (route.provider == 'openai' and route.base_url == DEFAULT_URLS['openai']

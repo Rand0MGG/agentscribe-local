@@ -45,7 +45,7 @@ class DesktopKnowledge:
 
     def knowledge_command(self, operation, values=None):
         allowed = {'view', 'permission', 'import', 'associate', 'terms', 'preview', 'extract',
-                   'notes', 'organize', 'question', 'chat', 'edit', 'export', 'cancel'}
+                   'notes', 'organize', 'question', 'chat', 'edit', 'export', 'cancel', 'trajectory'}
         if operation not in allowed or not isinstance(values or {}, dict):
             raise ValueError('不支持的课程操作。')
         if not self.values['beta_features'] or not self.knowledge or not self.knowledge.connected:
@@ -58,6 +58,14 @@ class DesktopKnowledge:
             raise ValueError('请等待字幕保存完成，再处理笔记。')
         if (values or {}).keys() & {'operation', 'root', 'identifier', 'epoch'}:
             raise ValueError('课程操作不能更改后台归属。')
+        if operation == 'trajectory':
+            params = values or {}
+            if (any(not isinstance(params.get(key), str) or not 0 < len(params[key]) <= 160
+                    for key in ('session_id', 'course_id', 'turn_id', 'request'))
+                    or type(params.get('offset')) is not int or params['offset'] < 0):
+                raise ValueError('轨迹读取参数无效，请重新打开本轮轨迹。')
+            if params['session_id'] != self.item['id']:
+                raise ValueError('当前录音已变化，请重新打开轨迹。')
         if operation == 'cancel':
             from .knowledge.lifecycle import cancel_task
             return cancel_task(self.knowledge, self.knowledge.operation)

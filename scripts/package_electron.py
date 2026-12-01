@@ -76,6 +76,8 @@ def copy_electron(root, destination, downloads, target):
         files = [p for p in directory.iterdir() if p.is_file() and p.name.split('.')[0].lower() in ('license', 'licence')]
         if not files and relative == 'node_modules/react-remove-scroll-bar':
             files = [root / 'packaging/electron/react-remove-scroll-bar-LICENSE']
+        if relative == 'node_modules/katex':
+            files.append(root / 'packaging/electron/KaTeX-fonts-OFL.txt')
         if not files or any(not path.is_file() for path in files):
             raise ValueError('前端依赖缺少许可全文：' + relative)
         licenses[relative.removeprefix('node_modules/').replace('/', '__')] = files

@@ -49,7 +49,7 @@ def test_partial_course_answers_use_available_text_and_keep_image_grant_separate
             service.before_image_request()
         speech = await tools['read_transcript_spans'].ainvoke({'ids': ['caption:1']})
         material = await tools['read_material_blocks'].ainvoke({'ids': ['block:' + first.id]})
-        assert 'Full courseware' in speech and first.text in material
+        assert 'Full courseware' in speech['caption:1']['text'] and first.text in material['block:' + first.id]['text']
         return {'answer': '证据可用', 'refs': [{'id': 'caption:1', 'quote': 'Full courseware'}]}
 
     monkeypatch.setattr(module, 'run_course_agent', answer)

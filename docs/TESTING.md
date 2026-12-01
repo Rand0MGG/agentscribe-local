@@ -84,7 +84,7 @@ git diff --check
 | `npm ci`、`npx install-electron --no`、`npm run build` | 锁定依赖与 Electron、TypeScript/Vite 构建；Python 路径见上文 |
 | `npm test` | 原生窗口基础流程、平台与辅助进程退出、IPC；需要登录图形会话 |
 | `npm --prefix dsh test` | 用 Electron Node 模式在隔离目录运行构建后的 DSH，核对模型、工具、后续回合与异常退出。模型回复为测试输入。 |
-| `npm run test:course-chat` | 用装有 `.[knowledge]` 的 Python 在主窗口和独立课程窗口验证连续对话、取消后追问、笔记页独立提问、草稿保留、引用跳转和重启入口。课程资料和模型回复使用测试样本。 |
+| `npm run test:course-chat` | 用装有 `.[knowledge]` 的 Python 在主窗口和独立课程窗口验证连续对话、实时轨迹、同轮工具参数纠错、结构化回执、字幕与课件定位、重开轨迹、取消后追问、独立提问和草稿保留。课程资料和模型回复使用测试样本。 |
 | `npm run test:api-connections` | 用隔离配置、测试凭据与回环模型接口验证 Electron 中的连接管理、同名模型选择和持久化。 |
 | `npm run test:chain` | renderer→preload→IPC→DesktopService→共享后台的真实回执；下载/云端使用执行边界替身 |
 | `npm run test:interaction` | 菜单、编辑、搜索、字幕修订和 650 条历史回放定位，覆盖切页后的阅读位置、回放连续性和模拟采集状态。 |

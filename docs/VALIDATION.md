@@ -2,6 +2,19 @@
 
 仅记录当前可核对的证据与限制；测试规则见 [TESTING](TESTING.md)，功能缺口见 [ROADMAP](ROADMAP.md)。历史逐轮记录已移至 [验证归档](archive/testing/VALIDATION_THROUGH_20261030.md)，不把旧通过数或“本地未提交”当作当前状态。
 
+## 2026-12-02 DSH 工具参数校验与结构化回执
+
+- Windows Electron 45 的独立课程窗口中，测试模型先用空参数调用 `read_transcript_spans`，收到缺少 `ids` 的错误，在同一轮改正并读回两条同时间的字幕。原生「结果」树能展开对应字幕，点击未被最终答案引用的那条也会定位到正确 ID。课件回执可打开对应页。应用重启后仍能回看；在隔离库修改字幕后，历史树仍显示原文字且来源定位入口已收起。[正式窗口探针](../desktop/scripts/course-chat-probe.cjs)
+- DSH 原生执行器探针覆盖六种工具、截断 JSON、缺字段、错误字段类型、空结果、分页、延期读图和输出契约。工具返回错误时间类型或非公开的图像路径字段时，DSH 记录 `INVALID_TOOL_OUTPUT`，模型和轨迹均未收到测试路径。[DSH 协议探针](../desktop/dsh/probe.mjs)
+- 在离线 HTTP 边界运行实际 Chat Completions 和 Responses SDK，核对错误与有效调用组合时的顺序、本轮纠错、预算压缩、撤回图像许可。Responses SDK 拒绝无法解码的参数时，本轮只发生一次模型请求，Python 未执行课程工具。另在独立浏览器验证旧格式、未知格式版本和损坏回执可回退到渲染结果。[供应商与课程工具回归](../tests/test_dsh_course_chat.py)
+- Windows 完整无音频回归通过 1,511 项，40 项因平台或运行环境跳过，原生音频导入次数为零。直接向 Responses SDK 注入错误类型的模拟参数时，Pydantic 发出一条序列化警告。前端及随包 DSH 生产构建通过，本次使用本机 Electron 和模拟供应商，未运行 macOS 或真实云端模型。
+
+## 2026-12-02 课程对话的 DSH 原生执行轨迹
+
+- Windows Electron 45 在隔离录音库中实际打开运行中的轨迹，然后停止回答并开始新一轮。新回合在独立课程窗口展开 `read_transcript_spans`，在「参数」中核对 `caption:1`，在「结果」中展开同一条目并核对测试字幕原文。退出并重启后，在主窗口再次读到同一工具回执。模型使用离线替身。[课程窗口探针](../desktop/scripts/course-chat-probe.cjs)
+- Electron 的 DSH 协议探针覆盖历史恢复、本轮事件顺序、真实工具往返、用量缺失和大事件分片。官方 `deriveTurnTokenUsage` 对有完整用量的两个步骤得出 30 个 token，少一个采样时返回未知。Python 回归另覆盖含中文和 emoji 的跨页记录、旧数据库、录音归属、失败及取消，验证轨迹单独读取。[DSH 探针](../desktop/dsh/probe.mjs)和[存储与 worker 回归](../tests/test_course_trajectory.py)
+- Windows 完整无音频回归通过 1,503 项，40 项因平台或运行环境跳过，原生音频导入次数为零。Electron 的 `test:chain`、`test:interaction`、`test:audio-adapter` 均通过。前端在干净安装锁定依赖后完成生产构建。与改动前的干净构建相比，前端静态文件增加约 5.38 MiB，轨迹组件按需加载。本轮未验证 macOS 原生窗口、真实云端延迟或安装器。
+
 ## 2026-12-01 桌面审查修复与验证
 
 - Apple Silicon 上运行完整无音频套件，1,532 项通过，5 项 Windows 专用测试跳过，守卫记录的原生音频导入次数为零。覆盖已保存录音按时间重开、全半角查找保留原文、设置写入与退出顺序，以及启动器握手后等待 Electron 退出。

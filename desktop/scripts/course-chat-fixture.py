@@ -13,6 +13,7 @@ from linguaflow.api_connections import APIConnections
 async def reply(self, messages, **kwargs):
     question_index = max(i for i, message in enumerate(messages) if message.type == 'human')
     question = messages[question_index].content
+    receipts = [message for message in messages[question_index + 1:] if message.type == 'tool']
     if '等待我取消本轮' in question:
         await asyncio.Future()
     if '给个类比' in question:
@@ -21,7 +22,7 @@ async def reply(self, messages, **kwargs):
         materials = json.loads(question)['first_source_ids']
         source = next(row for row in materials if row['kind'] == 'block' and row['page'] == 1)
         quote = 'Light bends in a prism.'
-        if not any(message.type == 'tool' for message in messages[question_index + 1:]):
+        if not receipts:
             answer = AIMessage(content='', tool_calls=[{
                 'name': 'read_material_blocks', 'args': {'ids': [source['id']]}, 'id': 'read-page-text',
             }])
@@ -29,13 +30,20 @@ async def reply(self, messages, **kwargs):
             assert quote in messages[-1].content
             answer = AIMessage(content=json.dumps({'answer': '讲义写道，光经过棱镜时会弯折。',
                 'refs': [{'id': source['id'], 'quote': quote}]}, ensure_ascii=False))
-    elif not any(message.type == 'tool' for message in messages[question_index + 1:]):
+    elif '请说明这节课的波段。' in question and not receipts:
         answer = AIMessage(content='', tool_calls=[{
-            'name': 'read_transcript_spans', 'args': {'ids': ['caption:1']}, 'id': 'read-evidence',
+            'name': 'read_transcript_spans', 'args': {}, 'id': 'missing-ids',
+        }])
+    elif not receipts or receipts[-1].tool_call_id == 'missing-ids':
+        if receipts:
+            assert 'ids' in receipts[-1].content and 'invalid arguments' in receipts[-1].content
+        answer = AIMessage(content='', tool_calls=[{
+            'name': 'read_transcript_spans', 'args': {'ids': ['caption:1', 'caption:0'] if receipts else ['caption:1']},
+            'id': 'read-evidence',
         }])
     else:
         quote = 'A spectrum has seven bands.'
-        if quote not in messages[-1].content:
+        if json.loads(receipts[-1].content)['caption:1']['text'] != quote:
             raise AssertionError('The course tool did not return the expected saved speech.')
         if '接着解释' in question:
             if not any(item.type == 'ai' and '首轮提到七个波段' in item.content for item in messages[:question_index]):

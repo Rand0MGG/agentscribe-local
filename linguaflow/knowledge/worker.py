@@ -22,7 +22,7 @@ from .rendering import image_bytes, page_images, render_material
 from .retrieval import markdown
 from .schemas import Term, fingerprint
 from .session import has_notes_grant, read_manifest, write_manifest
-from .storage import KnowledgeStore
+from .storage import KnowledgeStore, TurnTrajectory
 
 
 def emit(value):
@@ -47,6 +47,7 @@ class KnowledgeWorker:
         self.last_view_course = None
         self.checked_materials = None
         self.synced_store = None
+        self.active_trajectory = None
 
     def identity(self):
         """Re-resolve and verify identity before every write/publication, including external moves."""
@@ -116,6 +117,9 @@ class KnowledgeWorker:
                      'busy': self.task is not None and not self.task.done()}
         if host_script().is_file():
             value['conversation'] = self.store.conversation(self.manifest['course_id'])
+            trace = self.active_trajectory
+            value['active_trajectory'] = (trace.marker() if trace and trace.session_id == self.item['id']
+                                          and trace.course_id == self.manifest['course_id'] else None)
         digest = fingerprint([course, target, self.material_error, [(row.id, row.version) for row in self.blocks]])
         if digest != self.last_view_course:
             rendered = {}
@@ -187,9 +191,30 @@ class KnowledgeWorker:
             self.task.cancel()
         self.automatic = False
 
+    def read_trajectory(self, value):
+        # Local read only. An inaccessible page must not finish or fail an unrelated active chat.
+        response = {key: value[key] for key in ('session_id', 'course_id', 'turn_id', 'request', 'offset')}
+        response['type'] = 'trajectory_page'
+        try:
+            self.identity()
+            session_id, course_id = response['session_id'], response['course_id']
+            if (self.item['id'], self.manifest['course_id']) != (session_id, course_id):
+                raise ValueError('录音或课程关联已变化，请重新打开轨迹。')
+            trace = self.active_trajectory
+            turn_id, offset = response['turn_id'], response['offset']
+            if trace and (trace.session_id, trace.course_id, trace.turn_id) == (session_id, course_id, turn_id):
+                response.update(trace.page(offset))
+            else:
+                response.update(self.store.trajectory_page(course_id, turn_id, offset))
+        except (OSError, ValueError, KeyError, sqlite3.Error):
+            response.update(text='', end_offset=response['offset'], next_offset=None, count=0,
+                            message='无法读取本轮轨迹，请确认录音和课程仍已打开，再重试。')
+        self.notify(response)
+
     async def command(self, value):
         operation = value['operation']
         if operation == 'open':
+            self.active_trajectory = None
             self.library = Library(value['root'])
             self.item = next(row for row in self.library.index['sessions'] if row['id'] == value['identifier'])
             self.manifest = read_manifest(self.library, self.item['id'])
@@ -212,6 +237,9 @@ class KnowledgeWorker:
             return
         if self.store is None:
             raise ValueError('请先打开一段录音。')
+        if operation == 'trajectory':
+            self.read_trajectory(value)
+            return
         if operation == 'caption':
             self.store.observe(Caption(**value['caption']))
             return  # Do not re-send a whole course on each ASR result.
@@ -280,6 +308,7 @@ class KnowledgeWorker:
             self.cancel()
             self.course_path, self.course = course_for_folder(self.library, value['folder_id'], create=True)
             self.manifest['course_id'] = self.course['id']
+            self.active_trajectory = None
             self.manifest['notes_cloud'] = False
             self.manifest.pop('cloud_grants', None)
             self.manifest['asr_context'] = compile_context((Term(**row) for row in self.course['terms']),
@@ -308,14 +337,14 @@ class KnowledgeWorker:
             self.task = asyncio.create_task(self.preview_task())
             self.notify({'type': 'status', 'message': '正在本机准备原页，不上传课件，可取消。', 'busy': True, 'operation': 'preview'})
         elif operation in ('extract', 'notes', 'organize', 'question', 'chat'):
-            self.start_task(operation, value.get('question', ''), value.get('section', ''))
+            self.start_task(operation, value.get('question', ''), value.get('section', ''), value.get('request'))
         elif operation == 'view':
             self.sync_materials()
             self.view()
         else:
             raise ValueError('未知课程操作。')
 
-    def start_task(self, operation, question='', section=''):
+    def start_task(self, operation, question='', section='', request=None):
         if self.task is not None and not self.task.done():
             raise ValueError('已有课程任务正在处理，请等待或取消。')
         if operation == 'chat':
@@ -323,6 +352,8 @@ class KnowledgeWorker:
                 raise ValueError('课程对话组件缺失，请重新构建桌面端或修复安装。')
             if not isinstance(question, str) or not question.strip() or len(question) > 800:
                 raise ValueError('请输入不超过 800 个字符的课程问题。')
+            if request is not None and (not isinstance(request, str) or not 0 < len(request) <= 160):
+                raise ValueError('对话请求标识无效，请重新提问。')
         route = self.connections.current()
         if route is None:
             raise ValueError('请先在 API 管理中选择课程模型。')
@@ -338,9 +369,11 @@ class KnowledgeWorker:
             raise ValueError('课件尚未完成全页视觉读取，请先点击“完整阅读并提取术语”；原笔记保留。')
         self.last_started = asyncio.get_running_loop().time()
         self.last_error = False
+        if operation == 'chat':
+            self.active_trajectory = None
         if operation == 'notes':
             self.automatic = True
-        self.task = asyncio.create_task(self.cloud_task(operation, question, section, route))
+        self.task = asyncio.create_task(self.cloud_task(operation, question, section, route, request))
         self.notify({'type': 'status', 'message': '正在处理课程资料，可取消。', 'busy': True, 'operation': operation})
 
     async def import_task(self, folder_id, path):
@@ -380,7 +413,7 @@ class KnowledgeWorker:
         finally:
             self.notify({'type': 'idle', 'busy': False})
 
-    async def cloud_task(self, operation, question, section, route):
+    async def cloud_task(self, operation, question, section, route, request=None):
         service = None
         checks = FileChecks(self.library.root)
         completion = {'type': 'idle', 'busy': False}
@@ -417,6 +450,11 @@ class KnowledgeWorker:
                 if operation == 'chat':
                     scope = evidence_scope(job, service.images_enabled, route)
                     activity = []
+                    trace = self.active_trajectory = TurnTrajectory(self.item['id'], course_id, job.id, request)
+
+                    def report_trajectory(event):
+                        trace.append(event)
+                        self.notify({'type': 'chat_trajectory', **trace.marker()})
 
                     def report_activity(action):
                         activity.append(action)
@@ -424,7 +462,7 @@ class KnowledgeWorker:
                             'session_id': self.manifest['session_id'], 'course_id': course_id})
 
                     result = await run_course_agent(service, job, self.store.conversation(course_id, scope),
-                                            on_activity=report_activity)
+                                                    on_activity=report_activity, on_trajectory=report_trajectory)
                     result = {**result, 'activity': activity}
                 elif operation == 'notes':
                     result = await service.update_notes(job)
@@ -441,7 +479,8 @@ class KnowledgeWorker:
                 if operation == 'chat':
                     if job.course_version != self.course_version(route):
                         raise ValueError('课程资料或许可已变化，旧回答未保存。')
-                    self.store.save_turn(job, course_id, scope, result)
+                    self.store.save_turn(job, course_id, scope, result, trace)
+                    self.active_trajectory = None
                 elif operation == 'question':
                     self.store.validate_job(job, require_latest=True)
                     self.notify({'type': 'answer', **result, 'event_seq': job.event_seq,

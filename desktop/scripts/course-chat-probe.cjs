@@ -51,6 +51,27 @@ for name in ('课程录音 A','课程录音 B'):
 `, fixture, path.join(__dirname, 'course-chat-fixture.py')], {cwd: root, encoding: 'utf8'});
 
 let app;
+async function inspectCorrectedRead(dialog) {
+  const calls = dialog.locator('tr[data-kind="tool"]').filter({hasText:'read_transcript_spans'});
+  await calls.nth(1).waitFor();
+  assert.equal(await calls.count(), 2);
+  await calls.first().click();
+  await dialog.getByRole('tab', {name:'结果', exact:true}).click();
+  const rendered = dialog.getByRole('region', {name:'渲染结果', exact:true});
+  await rendered.getByText(/invalid arguments.*ids/i).first().waitFor();
+  const raw = dialog.getByRole('region', {name:'原始结果', exact:true});
+  assert.equal(await raw.getByRole('tree').count(), 0);
+  assert.equal(await dialog.getByRole('navigation', {name:'本次调用的来源'}).count(), 0);
+  await calls.nth(1).click();
+  await dialog.getByRole('tab', {name:'参数', exact:true}).click();
+  await dialog.getByRole('tabpanel').getByText(/caption:1/).first().waitFor();
+  await dialog.getByRole('tab', {name:'结果', exact:true}).click();
+  const tree = raw.getByRole('tree');
+  await tree.getByRole('button', {expanded:false}).first().click();
+  await tree.getByText(/A spectrum has seven bands/).first().waitFor();
+  await dialog.getByRole('navigation', {name:'本次调用的来源'}).getByTitle('caption:1', {exact:true}).waitFor();
+}
+
 async function launch() {
   app = await electron.launch({executablePath: require('electron'), args: [path.join(root, 'desktop'), '--no-audio'],
     env: {...process.env, AGENTSCRIBE_DESKTOP_PYTHON: python, AGENTSCRIBE_DESKTOP_LIBRARY: path.join(fixture, 'library'),
@@ -136,16 +157,36 @@ async function run() {
   await composer.fill('等待我取消本轮');
   await composer.press('Enter');
   await chat.getByRole('status').filter({hasText:'正在请求模型'}).waitFor();
+  const trajectory = chat.getByRole('dialog', {name:'执行轨迹'});
+  await chat.getByRole('button', {name:'查看过程', exact:true}).click();
+  await trajectory.getByRole('region', {name:'轨迹时间线'}).waitFor();
+  await trajectory.getByRole('button', {name:'关闭执行轨迹'}).click();
   await composer.fill('下一条草稿');
   await chat.getByRole('button',{name:'停止回答'}).click();
   await chat.getByRole('button',{name:'重新发送'}).waitFor();
   assert.equal(await composer.inputValue(), '下一条草稿');
+  await chat.getByRole('button', {name:'查看过程', exact:true}).click();
+  await trajectory.getByText('本轮已中断，以下是中断前收到的事件。', {exact:true}).waitFor();
+  await trajectory.getByRole('region', {name:'轨迹时间线'}).waitFor();
+  await trajectory.getByRole('button', {name:'关闭执行轨迹'}).click();
   await send('请说明这节课的波段。', '首轮提到七个波段。');
   const first = chat.getByRole('log').locator('article').first();
   assert.equal(await first.getByRole('button', {name: /课堂原文/}).isVisible(), false);
-  await first.getByText('查看过程', {exact:true}).click();
-  await first.getByText('阅读课堂原文', {exact:true}).waitFor();
-  await first.getByText('查看过程', {exact:true}).click();
+  await first.getByRole('button', {name:'查看过程', exact:true}).click();
+  await trajectory.getByRole('region', {name:'轨迹时间线'}).waitFor();
+  await inspectCorrectedRead(trajectory);
+  for (const kind of ['user', 'message']) {
+    const badges = trajectory.locator(`tr[data-kind="${kind}"] svg use`);
+    assert(await badges.evaluateAll(icons => icons.length > 0 && icons.every(icon => {
+      const symbol = document.getElementById(icon.getAttribute('href').slice(1));
+      return symbol && (!icon.closest('svg').getBoundingClientRect().width || icon.getBBox().width > 0);
+    })), `Native ${kind} badge must resolve its icon in the course window`);
+  }
+  await chat.screenshot({path:path.join(evidence, 'course-native-trajectory.png')});
+  // The tool returned two same-time captions. Only caption:1 was cited in the answer.
+  await trajectory.getByRole('navigation', {name:'本次调用的来源'}).getByTitle('caption:0', {exact:true}).click();
+  await main.locator('.caption.located[data-caption="0"]').waitFor();
+  await trajectory.waitFor({state:'hidden'});
   await first.locator('.chat-sources summary').click();
   // Older course windows supplied only the recording and timestamp.
   await chat.evaluate(async () => {
@@ -177,6 +218,12 @@ async function run() {
   await send('给个类比。', '可以类比为一束光穿过棱镜。');
   await chat.getByRole('log').getByText('此回答未提供可核对的课程引用。', {exact: true}).waitFor();
   await send('请引用讲义中棱镜的说明。', '讲义写道，光经过棱镜时会弯折。');
+  await chat.getByRole('log').locator('article').last().getByRole('button', {name:'查看过程', exact:true}).click();
+  await trajectory.locator('tr[data-kind="tool"]').filter({hasText:'read_material_blocks'}).click();
+  await trajectory.getByRole('tab', {name:'结果', exact:true}).click();
+  await trajectory.getByRole('navigation', {name:'本次调用的来源'}).getByRole('button', {name:/第 1 页/}).click();
+  await chat.getByText('Light bends in a prism.', {exact:true}).waitFor();
+  await chat.getByRole('tab', {name:'对话', exact:true}).click();
   await chat.getByRole('log').locator('article').last().locator('.chat-sources summary').click();
   await chat.getByRole('log').getByRole('button', {name: /第 1 页/}).click();
   await chat.getByText('Light bends in a prism.', {exact: true}).waitFor();
@@ -204,6 +251,11 @@ async function run() {
   assert.equal(await inlineLog.locator('article').count(), 4);
   await input.fill('核对完原文再继续');
   const source = inlineLog.locator('article').first();
+  await source.getByRole('button', {name:'查看过程', exact:true}).click();
+  const reopenedTrace = main.getByRole('dialog', {name:'执行轨迹'});
+  await inspectCorrectedRead(reopenedTrace);
+  await main.keyboard.press('Escape');
+  await reopenedTrace.waitFor({state:'hidden'});
   await source.locator('.chat-sources summary').click();
   await source.getByRole('button', {name:/课堂原文/}).click();
   await main.locator('.caption.located .source').filter({hasText:'A spectrum has seven bands.'}).waitFor();
@@ -231,19 +283,47 @@ async function run() {
   assert.equal(await input.inputValue(), '');
   await chat.keyboard.press('Escape');
   await closeWorkspace(app, main); app = null;
+  // Change a saved source in the isolated fixture before the next process opens it.
+  execFileSync(python, ['-c', String.raw`
+from pathlib import Path
+from dataclasses import replace
+import sys
+from linguaflow.library import Library
+library = Library(Path(sys.argv[1]))
+item = next(row for row in library.index['sessions'] if row['name'] == '课程录音 A')
+_, captions = library.load(item)
+library.save(item, [replace(row, source='Revised fixture speech.') if row.id == 1 else row for row in captions])
+`, path.join(fixture, 'library')], {cwd:root, encoding:'utf8'});
   main = await launch();
   await main.locator('.workspace-rail [aria-current="page"][aria-label="对话"]').waitFor();
+  await main.getByRole('button', {name:'课程录音 A', exact:true}).click();
+  const revised = main.getByRole('log').locator('article').first();
+  await revised.getByText('这轮回答之后，课程来源或笔记已有更新。').waitFor();
+  await revised.getByRole('button', {name:'查看过程', exact:true}).click();
+  const historical = main.getByRole('dialog', {name:'执行轨迹'});
+  await historical.locator('tr[data-kind="tool"]').filter({hasText:'read_transcript_spans'}).nth(1).click();
+  await historical.getByRole('tab', {name:'结果', exact:true}).click();
+  const oldTree = historical.getByRole('region', {name:'原始结果', exact:true}).getByRole('tree');
+  await oldTree.getByRole('button', {expanded:false}).first().click();
+  await oldTree.getByText(/A spectrum has seven bands/).first().waitFor();
+  assert.equal(await historical.getByRole('navigation', {name:'本次调用的来源'}).count(), 0);
+  await historical.getByRole('button', {name:'关闭执行轨迹'}).click();
   await main.getByRole('button', {name:'新录音', exact:true}).click();
   await main.getByRole('heading', {name:'准备开始录音'}).waitFor();
   await closeWorkspace(app, main); app = null;
   assert.deepEqual(errors, []);
   assert(!fs.existsSync(path.join(fixture, 'blocked.log')));
-  console.log('Embedded DSH: inline and standalone chat, retained drafts, source navigation, cancellation, recording isolation and startup preference passed.');
+  console.log('Embedded DSH: argument correction, structured receipts, source links, historical receipts after edits, reopened trajectory, cancellation and recording isolation passed.');
 }
 run().catch(async error => {
   console.error(error);
   for (const window of app?.windows() || []) {
     console.error(await window.locator('.knowledge-status').allTextContents().catch(() => []));
+    const inspected = window.getByRole('dialog', {name:'执行轨迹'});
+    if (await inspected.isVisible().catch(() => false)) {
+      console.error((await inspected.innerText()).slice(0, 2000));
+      await window.screenshot({path:path.join(evidence,'trajectory-failure.png')}).catch(() => {});
+    }
   }
   process.exitCode = 1;
 })

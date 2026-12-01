@@ -9,6 +9,49 @@ from ..core import source_is_final
 from .files import checked_path
 from .schemas import MAX_NOTE_PAYLOAD_BYTES, MAX_NOTES_PER_BATCH, NoteJob, fingerprint, job_payload_bytes
 
+TRAJECTORY_PAGE_CHARS = 32 * 1024
+
+
+class TurnTrajectory:
+    """Recording-owned JSON lines, split even when one native event spans several IPC pages."""
+    def __init__(self, session_id, course_id, turn_id, request=None):
+        self.session_id, self.course_id, self.turn_id = session_id, course_id, turn_id
+        self.request = request
+        self.pages = []
+        self.count = self.size = 0
+
+    def append(self, event):
+        line = json.dumps(event, ensure_ascii=False, separators=(',', ':'), allow_nan=False) + '\n'
+        self.count += 1
+        self.size += len(line)
+        if self.pages and len(self.pages[-1]) < TRAJECTORY_PAGE_CHARS:
+            available = TRAJECTORY_PAGE_CHARS - len(self.pages[-1])
+            self.pages[-1] += line[:available]
+            line = line[available:]
+        self.pages.extend(line[i:i + TRAJECTORY_PAGE_CHARS] for i in range(0, len(line), TRAJECTORY_PAGE_CHARS))
+
+    def marker(self):
+        marker = dict(session_id=self.session_id, course_id=self.course_id, turn_id=self.turn_id, count=self.count)
+        if self.request is not None:
+            marker['request'] = self.request
+        return marker
+
+    def page(self, offset):
+        index, start = _trajectory_position(offset, self.size)
+        text = self.pages[index][start:] if offset < self.size else ''
+        return _trajectory_result(text, offset, self.size, self.count)
+
+
+def _trajectory_position(offset, size):
+    if type(offset) is not int or not 0 <= offset <= size:
+        raise ValueError('轨迹读取位置已失效，请重新打开本轮轨迹。')
+    return divmod(offset, TRAJECTORY_PAGE_CHARS)
+
+
+def _trajectory_result(text, offset, size, count):
+    end = offset + len(text)
+    return dict(text=text, end_offset=end, next_offset=end if end < size else None, count=count)
+
 
 class KnowledgeStore:
     def __init__(self, root, directory, session_id, epoch=None):
@@ -33,6 +76,9 @@ class KnowledgeStore:
                 db.execute('INSERT OR IGNORE INTO meta VALUES (?, ?)', (key, value))
             if self._meta(db, 'session_id') != session_id or self._meta(db, 'schema') != '1':
                 raise ValueError('知识库归属或格式无效，原数据未修改。')
+            db.execute('''CREATE TABLE IF NOT EXISTS trajectory_pages (
+                turn_id TEXT NOT NULL, page INTEGER NOT NULL, data TEXT NOT NULL,
+                PRIMARY KEY(turn_id, page)) WITHOUT ROWID''')
             db.execute('INSERT OR REPLACE INTO meta VALUES (?, ?)', ('epoch', self.epoch))
 
     @contextmanager
@@ -314,7 +360,25 @@ class KnowledgeStore:
                               'ORDER BY rowid DESC LIMIT 20', (course_id, scope, scope)).fetchall()
             return [json.loads(row['data']) for row in reversed(rows)]
 
-    def save_turn(self, job, course_id, scope, result):
+    def trajectory_page(self, course_id, turn_id, offset):
+        with self.connection() as db:
+            row = db.execute('SELECT data FROM conversation WHERE id=? AND course_id=?', (turn_id, course_id)).fetchone()
+            turn = json.loads(row['data']) if row else {}
+            if not turn.get('trajectory_count'):
+                raise ValueError('当前课程没有这轮已保存的轨迹。')
+            size = turn['trajectory_chars']
+            index, start = _trajectory_position(offset, size)
+            text = ''
+            if offset < size:
+                part = db.execute('SELECT data FROM trajectory_pages WHERE turn_id=? AND page=?',
+                                  (turn_id, index)).fetchone()
+                expected = min(TRAJECTORY_PAGE_CHARS, size - index * TRAJECTORY_PAGE_CHARS)
+                if not part or len(part['data']) != expected:
+                    raise ValueError('本轮轨迹页面不完整，请重新打开录音后重试。')
+                text = part['data'][start:]
+            return _trajectory_result(text, offset, size, turn['trajectory_count'])
+
+    def save_turn(self, job, course_id, scope, result, trajectory=None):
         with self.connection() as db:
             db.execute('BEGIN IMMEDIATE')
             self._validate_job(db, job)
@@ -325,6 +389,12 @@ class KnowledgeStore:
                        for ref in result['refs']}
             turn = dict(id=job.id, session_id=self.session_id, course_id=course_id, question=job.question,
                         **result, sources=sources, event_seq=job.event_seq, notes_version=job.notes_version)
+            if trajectory and trajectory.count:
+                if (trajectory.session_id, trajectory.course_id, trajectory.turn_id) != (self.session_id, course_id, job.id):
+                    raise ValueError('轨迹与本轮问答的归属不一致，请重新提问。')
+                db.executemany('INSERT INTO trajectory_pages VALUES (?,?,?)',
+                               ((job.id, page, data) for page, data in enumerate(trajectory.pages)))
+                turn.update(trajectory_count=trajectory.count, trajectory_chars=trajectory.size)
             db.execute('INSERT INTO conversation VALUES (?,?,?,?)',
                        (job.id, course_id, scope, json.dumps(turn, ensure_ascii=False)))
 

@@ -307,6 +307,9 @@ h2 { font-size:21px; font-weight:600; margin:0 0 8px; }
 .chat-sources .reference-list { flex-direction:column; align-items:flex-start; }
 .chat-source blockquote { border-inline-start:2px solid var(--border); margin:4px 0 5px 4px; padding-inline-start:8px; white-space:pre-wrap; }
 .chat-history ol { padding-inline-start:22px; margin:4px 0; }
+.chat-trace-button.button { color:var(--muted); font-size:12px; margin-top:5px; }
+.course-trajectory-panel { height:100%; min-height:0; display:flex; flex-direction:column; }
+.course-trajectory-panel > :last-child { min-height:0; }
 .chat-progress details { margin-top:5px; font-size:12px; }
 .chat-progress summary { cursor:pointer; }
 .chat-progress ol { margin:4px 0; }

@@ -2,6 +2,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { Button, Choice, EditDialog, Icon, Modal } from './components';
 import { CourseNavigation } from './CourseNavigation';
 import { CourseChat, chatActions, type ChatAttempt } from './CourseChat';
+import type { ReceiptSource } from './CourseTrajectoryView';
 import { APIConnectionsManager, APIModelPicker, useAPIConnections } from './APIConnections';
 import { bridge, clock, request, type Bootstrap, type ConversationTurn, type RequestArgs } from './types';
 
@@ -30,7 +31,7 @@ export function Knowledge({ onClose, active, recordingName, onSeek }: { onClose?
   const recording = useRef<string | null>(null);
   const identity = useRef('');
   const [chatDraft, setChatDraft] = useState('');
-  const submittedChat = useRef<{ owner: string; text: string; lastTurn?: string } | null>(null);
+  const submittedChat = useRef<{ owner: string; request: string; text: string; lastTurn?: string } | null>(null);
   const [attempt, setAttempt] = useState<ChatAttempt | null>(null);
   const [chatSettings, setChatSettings] = useState(false);
   const [chatNotice, setChatNotice] = useState('');
@@ -61,6 +62,21 @@ export function Knowledge({ onClose, active, recordingName, onSeek }: { onClose?
         if (!data.item) setMessage('请先新建或打开录音。');
       }
       if (event !== 'knowledge') return;
+      // Each open inspector consumes only the page bearing its own request ID.
+      if (data.type === 'trajectory_page') return;
+      if (data.type === 'chat_trajectory') {
+        if (submittedChat.current && data.request === submittedChat.current.request &&
+            data.session_id === recording.current && data.course_id === course.current &&
+            typeof data.session_id === 'string' && typeof data.turn_id === 'string' && typeof data.count === 'number') {
+          const trajectory = { session_id: data.session_id, course_id: data.course_id, turn_id: data.turn_id, count: data.count };
+          setAttempt(old => old ? { ...old, trajectory } : old);
+        }
+        return;
+      }
+      if (data.type === 'status' && data.operation === 'chat' && data.busy && !submittedChat.current) {
+        // A chat started by the other window replaces the worker's last incomplete trace.
+        setAttempt(old => old?.trajectory ? { ...old, trajectory: undefined } : old);
+      }
       const chatMessage = !!submittedChat.current && (data.type === 'error' || data.type === 'status');
       if (data.type === 'view') {
         setConnected(true);
@@ -76,6 +92,10 @@ export function Knowledge({ onClose, active, recordingName, onSeek }: { onClose?
           setAnswer(null); setPage(''); setSelectedNote(''); setSection(''); setQuestion(''); setUsage(''); setSelectedTerms([]);
         }
         const submitted = submittedChat.current, latest = data.conversation?.at(-1);
+        const marker = data.active_trajectory;
+        if (submitted && marker?.request === submitted.request && marker.session_id === recording.current && marker.course_id === identifier) {
+          setAttempt(old => old && (!old.trajectory || marker.count > old.trajectory.count) ? { ...old, trajectory: marker } : old);
+        }
         if (submitted?.owner === nextIdentity && latest && latest.id !== submitted.lastTurn && latest.question === submitted.text.trim()) {
           submittedChat.current = null; setAttempt(null);
         }
@@ -154,18 +174,46 @@ export function Knowledge({ onClose, active, recordingName, onSeek }: { onClose?
     return () => { current = false; };
   }, [block?.id, block?.preview_image_path, visual?.image_path]);
   useLayoutEffect(() => { if (reading.current) reading.current.scrollTop = 0; }, [block?.id, block?.version, visual?.version]);
+  function locateSource(id: string, source: any) {
+    if (source.kind === 'caption') {
+      const match = /^caption:(\d+)$/.exec(id);
+      onSeek({ seconds: source.start || 0, identifier: view.manifest?.session_id, caption_id: match ? Number(match[1]) : null });
+    } else {
+      setPage(id.replace(/^block:/, '').replace(/:visual$/, ''));
+      setTab('课件');
+    }
+  }
   function refs(rows: any[], sources: any, withQuotes = false) {
     return <div className="reference-list">{rows.map((ref: any, index: number) => {
       const source = sources?.[ref.id];
-      const link = <Button key={`${ref.id}-${index}`} variant="quiet" disabled={!source || active && source.kind === 'caption'} onClick={() => {
-        if (source.kind === 'caption') {
-          const match = /^caption:(\d+)$/.exec(ref.id);
-          onSeek({ seconds: source.start || 0, identifier: view.manifest?.session_id, caption_id: match ? Number(match[1]) : null });
-        }
-        else { setPage(ref.id.replace(/^block:/, '').replace(/:visual$/, '')); setTab('课件'); }
-      }} title={ref.quote}>{source?.kind === 'caption' ? `课堂原文 · ${clock(source.start || 0)}` : source?.title || ref.id}{source?.page ? ` · 第 ${source.page} 页` : ''}</Button>;
+      const link = <Button key={`${ref.id}-${index}`} variant="quiet" disabled={!source || active && source.kind === 'caption'}
+        onClick={() => locateSource(ref.id, source)} title={ref.quote}>{source?.kind === 'caption' ? `课堂原文 · ${clock(source.start || 0)}` : source?.title || ref.id}{source?.page ? ` · 第 ${source.page} 页` : ''}</Button>;
       return withQuotes ? <div className="chat-source" key={`${ref.id}-${index}`}>{link}{ref.quote && <blockquote>{ref.quote}</blockquote>}</div> : link;
     })}</div>;
+  }
+  function receiptSources(sources: readonly ReceiptSource[], turn: ConversationTurn, closeTrace: () => void) {
+    if (!connected || turn.session_id !== view.manifest?.session_id || turn.course_id !== (view.course?.id || '')) return null;
+    const links = sources.map(({ id, start }) => {
+      const caption = /^caption:(\d+)$/.exec(id);
+      if (caption && Number.isSafeInteger(Number(caption[1]))) {
+        const current = view.sources?.[id];
+        if (current && (current.deleted || !current.final || !current.saved)) return null;
+        const time = current?.start ?? start;
+        return <Button key={id} variant="quiet" disabled={active} title={id} onClick={() => {
+          closeTrace(); locateSource(id, { kind: 'caption', start: time });
+        }}>字幕 #{caption[1]}{typeof time === 'number' ? ` · ${clock(time)}` : ''}</Button>;
+      }
+      if (!id.startsWith('block:')) return null;
+      const blockId = id.slice('block:'.length);
+      const material = view.blocks?.find((row: any) => row.id === blockId);
+      if (!material || !blocks.some((row: any) => row.id === blockId.replace(/:visual$/, ''))) return null;
+      return <Button key={id} variant="quiet" title={id} onClick={() => {
+        closeTrace(); locateSource(id, { kind: 'block' });
+      }}>{material.title} · 第 {material.page} 页</Button>;
+    }).filter(Boolean);
+    return links.length ? <nav aria-label="本次调用的来源" className="course-receipt-sources">
+      <span>定位来源</span>{links}
+    </nav> : null;
   }
   const selected = api.view?.selected;
   const connection = api.view?.connections.find(row => row.id === selected?.connection_id);
@@ -179,11 +227,11 @@ export function Knowledge({ onClose, active, recordingName, onSeek }: { onClose?
   </>;
   async function submitChat(text: string) {
     if (active || busy || !notesAllowed || !text.trim() || submittedChat.current) return;
-    const submission = { owner: identity.current, text, lastTurn: conversation?.at(-1)?.id };
+    const submission = { owner: identity.current, request: crypto.randomUUID(), text, lastTurn: conversation?.at(-1)?.id };
     submittedChat.current = submission;
     setAttempt({ text, phase: 'waiting', detail: '正在发送问题', steps: [] });
     setChatDraft(old => old === text ? '' : old); setChatNotice('');
-    try { await request('knowledge.command', { operation: 'chat', values: { question: text.trim() } }); }
+    try { await request('knowledge.command', { operation: 'chat', values: { question: text.trim(), request: submission.request } }); }
     catch (error) { if (submittedChat.current === submission) finishIncomplete((error as Error).message); }
   }
   async function stopChat() {
@@ -250,7 +298,7 @@ export function Knowledge({ onClose, active, recordingName, onSeek }: { onClose?
     {isChat && conversation && <CourseChat key={identity.current} jump={jump} turns={conversation} eventSeq={view.event_seq} notesVersion={view.notes_version}
       attempt={attempt} draft={chatDraft} setDraft={setChatDraft} submit={submitChat} stop={stopChat}
       enabled={!busy && !active && notesAllowed} blockedReason={blockedReason} model={view.model_id || selected?.model || ''} allowed={notesAllowed}
-      settings={() => setChatSettings(true)} references={turn => refs(turn.refs, turn.sources, true)} />}
+      settings={() => setChatSettings(true)} references={turn => refs(turn.refs, turn.sources, true)} receiptSources={receiptSources} />}
     </div>{(!isChat || !connected || taskBusy && !submittedChat.current) && <footer className="knowledge-footer">{!connected && <Button onClick={() => request('knowledge.open').catch(error => setMessage(error.message))}>重新连接</Button>}<span>{!isChat && (usage || '云端任务按输入与调用次数限额；不会上传录音。')}</span><Button disabled={!taskBusy} onClick={() => command('cancel')}>取消任务</Button></footer>}
     {chatSettings && <Modal title="模型与发送权限" open width={500} onClose={() => setChatSettings(false)}>
       <div className="chat-preferences"><APIModelPicker state={api} disabled={taskBusy} />{cloudPermission}

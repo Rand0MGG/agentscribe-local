@@ -13,7 +13,7 @@ def _json(value):
 
 def _read_page(sources, ids, offset, limit, start=0, *, notes=False):
     if offset < 0 or limit <= 0 or start < 0:
-        return _json({'error': 'Use a nonnegative offset and start, and a positive character limit.'})
+        return {'error': 'Use a nonnegative offset and start, and a positive character limit.'}
     rows = {}
     result = {'notes': rows} if notes else rows
     # Reserve space for the cursor even when the page fills mid-record.
@@ -63,7 +63,7 @@ def _read_page(sources, ids, offset, limit, start=0, *, notes=False):
             length = len(_json(value).encode())
         rows[key] = value
         remaining -= header_bytes + length
-    return _json(result)
+    return result
 
 
 def course_tools(service, job):
@@ -71,59 +71,58 @@ def course_tools(service, job):
     sources = job.sources
     pending_images = {}
     @tool
-    def read_material_page(identifier: str) -> str:
+    def read_material_page(identifier: str) -> dict:
         """Request a course page image by visual source ID. Request deferred IDs again after the queued images arrive."""
         if (not service.images_enabled or identifier not in sources
                 or not sources[identifier].get('image_path')):
             raise ValueError('本页不属于已授权的课程图像。')
         if len(pending_images) >= MAX_REQUEST_IMAGES and identifier not in pending_images:
-            return _json({'id': identifier, 'status': 'deferred',
-                          'hint': 'Inspect the queued images first, then request this ID again if needed.'})
+            return {'id': identifier, 'status': 'deferred',
+                    'hint': 'Inspect the queued images first, then request this ID again if needed.'}
         pending_images[identifier] = sources[identifier]
-        return json.dumps({'id': identifier, 'page': sources[identifier]['page'],
-                           'image': 'The page image will be attached to your next user message.'}, ensure_ascii=False)
+        return {'id': identifier, 'page': sources[identifier]['page'],
+                'image': 'The page image will be attached to your next user message.'}
     @tool
-    def search_course_materials(query: str, offset: int = 0) -> str:
+    def search_course_materials(query: str, offset: int = 0) -> list:
         """Search frozen materials, or page through five IDs using an empty query and offset."""
         if offset < 0:
             raise ValueError('检索偏移无效。')
         material = {key: row for key, row in sources.items() if row['kind'] == 'block'}
         ids = rank_sources(query, material) if query.strip() else list(material)
-        return json.dumps([{'id': key, 'title': material[key].get('title'), 'page': material[key].get('page')}
-                           for key in ids[offset:offset+5]], ensure_ascii=False)
+        return [{'id': key, 'title': material[key].get('title'), 'page': material[key].get('page')}
+                for key in ids[offset:offset+5]]
     @tool
-    def search_transcript_spans(query: str, offset: int = 0) -> str:
+    def search_transcript_spans(query: str, offset: int = 0) -> dict:
         """Find saved speech, or list it ten spans at a time with an empty query.
         Each preview includes total_chars; read directly at any character offset, including near the end."""
         if offset < 0:
             raise ValueError('检索偏移无效。')
         speech = {key: row for key, row in sources.items() if row['kind'] == 'caption'}
         ids = rank_sources(query, speech) if query.strip() else sorted(speech, key=lambda key: speech[key].get('start', 0))
-        return json.dumps({'total': len(ids), 'next_offset': offset+10,
-            'spans': [{'id': key, 'start': speech[key].get('start'), 'total_chars': len(speech[key]['text']),
-                       'preview': speech[key]['text'][:80]}
-                      for key in ids[offset:offset+10]]}, ensure_ascii=False)
+        return {'total': len(ids), 'next_offset': offset+10,
+                'spans': [{'id': key, 'start': speech[key].get('start'), 'total_chars': len(speech[key]['text']),
+                           'preview': speech[key]['text'][:80]} for key in ids[offset:offset+10]]}
     def read(ids, kind, offset, limit):
         if any(key not in sources or sources[key]['kind'] != kind for key in ids):
             raise ValueError('工具引用超出当前任务范围。')
         return _read_page(sources, ids, offset, limit)
     @tool
-    def read_material_blocks(ids: list[str], offset: int = 0, limit: int = READ_PAGE_BYTES) -> str:
+    def read_material_blocks(ids: list[str], offset: int = 0, limit: int = READ_PAGE_BYTES) -> dict:
         """Read selected material IDs. offset/limit measure characters per ID. For more text, read that ID at
         next_offset; for remaining requested IDs, resubmit the list from next_id_index (zero-based)."""
         return read(ids, 'block', offset, limit)
     @tool
-    def read_transcript_spans(ids: list[str], offset: int = 0, limit: int = READ_PAGE_BYTES) -> str:
+    def read_transcript_spans(ids: list[str], offset: int = 0, limit: int = READ_PAGE_BYTES) -> dict:
         """Read selected speech IDs at any character offset (use total_chars from search to jump to the end).
         limit is characters per ID. For more speech, read that ID at
         next_offset; for remaining requested IDs, resubmit the list from next_id_index (zero-based)."""
         return read(ids, 'caption', offset, limit)
     @tool
-    def read_section_notes(section: str = '', start: int = 0, note_id: str = '', offset: int = 0) -> str:
+    def read_section_notes(section: str = '', start: int = 0, note_id: str = '', offset: int = 0) -> dict:
         """List note sections with an empty section (continue at next_start). Read a section's notes from start
         (continue at next_id_index), or pass note_id and next_offset as offset to continue a single note."""
         if start < 0 or offset < 0:
-            return _json({'error': 'Use a nonnegative start and offset.'})
+            return {'error': 'Use a nonnegative start and offset.'}
         if not section:
             allowed = set(job.sections)
             names = list(dict.fromkeys(note['section'] for note in job.notes if note['section'] in allowed))
@@ -136,9 +135,9 @@ def course_tools(service, job):
                     break
                 result['sections'].append(names[index])
                 remaining -= size
-            return _json(result)
+            return result
         if section not in job.sections:
-            return _json({'notes': {}, 'hint': 'No accessible notes for this section. Use an empty section to list names.'})
+            return {'notes': {}, 'hint': 'No accessible notes for this section. Use an empty section to list names.'}
         notes = {note['id']: note for note in job.notes if note['section'] == section}
         if note_id and note_id not in notes:
             raise ValueError('笔记不属于当前章节。')

@@ -1,7 +1,9 @@
 import { memo, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { marked, type Token, type Tokens } from 'marked';
 import { Button, Icon } from './components';
-import type { ConversationTurn } from './types';
+import { CourseTrajectoryDialog } from './CourseTrajectoryDialog';
+import type { ReceiptSource } from './CourseTrajectoryView';
+import type { ConversationTurn, TrajectoryMarker } from './types';
 
 export const chatActions: Record<string, string> = {
   model: '请求模型', search_transcript_spans: '搜索课堂原文', read_transcript_spans: '阅读课堂原文',
@@ -14,6 +16,7 @@ export type ChatAttempt = {
   phase: 'waiting' | 'stopping' | 'failed' | 'stopped';
   detail: string;
   steps: string[];
+  trajectory?: TrajectoryMarker;
 };
 
 function renderTokens(tokens: Token[] = []): ReactNode {
@@ -67,13 +70,20 @@ type Props = {
   allowed: boolean;
   settings: () => void;
   references: (turn: ConversationTurn) => ReactNode;
+  receiptSources: (sources: readonly ReceiptSource[], turn: ConversationTurn, close: () => void) => ReactNode;
 };
 
-export function CourseChat({ jump, turns, eventSeq, notesVersion, attempt, draft, setDraft, submit, stop, enabled, blockedReason, model, allowed, settings, references }: Props) {
+export function CourseChat({ jump, turns, eventSeq, notesVersion, attempt, draft, setDraft, submit, stop, enabled, blockedReason, model, allowed, settings, references, receiptSources }: Props) {
   const log = useRef<HTMLDivElement>(null), input = useRef<HTMLTextAreaElement>(null);
   const follow = useRef(true), composing = useRef(false);
   const pendingQuestion = useRef<string | null>(null);
   const [atEnd, setAtEnd] = useState(true);
+  const [selectedTurn, setSelectedTurn] = useState<string | null>(null);
+  const saved = selectedTurn ? turns.find(turn => turn.id === selectedTurn) : undefined;
+  const live = attempt?.trajectory;
+  const trace = saved?.trajectory_count
+    ? { session_id: saved.session_id, course_id: saved.course_id, turn_id: saved.id, count: saved.trajectory_count }
+    : live?.turn_id === selectedTurn ? live : undefined;
   const waiting = attempt?.phase === 'waiting' || attempt?.phase === 'stopping';
   const latest = turns.at(-1);
   const empty = !turns.length && !attempt;
@@ -128,19 +138,25 @@ export function CourseChat({ jump, turns, eventSeq, notesVersion, attempt, draft
             {turn.event_seq !== eventSeq || turn.notes_version !== notesVersion ? <small>这轮回答之后，课程来源或笔记已有更新。</small>
               : turn.refs.length ? <details className="chat-sources"><summary><Icon name="course-files" />{turn.refs.length} 个来源</summary>{references(turn)}</details>
                 : <small>此回答未提供可核对的课程引用。</small>}
-            {!!turn.activity?.length && <details className="chat-history"><summary>查看过程</summary><ol>{turn.activity.map((action, i) => <li key={i}>{chatActions[action] || '课程工具'}</li>)}</ol></details>}
+            {turn.trajectory_count ? <Button variant="quiet" className="chat-trace-button" onClick={() => setSelectedTurn(turn.id)}>查看过程</Button>
+              : !!turn.activity?.length && <details className="chat-history"><summary>查看过程</summary><ol>{turn.activity.map((action, i) => <li key={i}>{chatActions[action] || '课程工具'}</li>)}</ol></details>}
           </div>
         </article>)}
         {attempt && <article className="chat-turn">
           <div className="chat-user" aria-label="你">{attempt.text.trim()}</div>
           <div className="chat-reply chat-progress"><div className="chat-byline"><Icon name="wave" />AgentScribe</div>
             <p role={attempt.phase === 'failed' ? 'alert' : 'status'}>{waiting && <span aria-hidden="true" className="chat-pulse" />}{attempt.detail}</p>
-            {!!attempt.steps.length && <details><summary>本轮活动 · {attempt.steps.length}</summary><ol>{attempt.steps.map((step, index) => <li key={index}>{step}</li>)}</ol></details>}
+            {live ? <Button variant="quiet" className="chat-trace-button" onClick={() => setSelectedTurn(live.turn_id)}>查看过程</Button>
+              : !!attempt.steps.length && <details><summary>本轮活动 · {attempt.steps.length}</summary><ol>{attempt.steps.map((step, index) => <li key={index}>{step}</li>)}</ol></details>}
             {!waiting && <Button variant="quiet" disabled={!enabled} onClick={() => send(attempt.text)}>重新发送</Button>}
           </div>
         </article>}
       </div>
     </div>
+    {trace && <CourseTrajectoryDialog key={trace.turn_id} trace={trace}
+      renderSources={saved && saved.event_seq === eventSeq && saved.notes_version === notesVersion
+        ? sources => receiptSources(sources, saved, () => setSelectedTurn(null)) : undefined}
+      incomplete={!saved && !waiting} onClose={() => setSelectedTurn(null)} />}
     <div className="chat-compose-area">
       {!atEnd && <Button className="chat-jump" aria-label="回到最新消息" title="回到最新消息" onClick={() => { if (log.current) log.current.scrollTop = log.current.scrollHeight; }}><Icon name="send" /></Button>}
       {blockedReason && !waiting && <div className="chat-blocked" role="status">{blockedReason}</div>}

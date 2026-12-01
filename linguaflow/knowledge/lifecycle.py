@@ -16,12 +16,17 @@ class KnowledgeState:
         if isinstance(value.get('busy'), bool):
             self.busy = value['busy']
             self.view['busy'] = self.busy
+        if value.get('type') == 'status' and value.get('operation') == 'chat' and self.busy:
+            self.view['active_trajectory'] = None
         if value.get('type') in ('disconnected', 'idle'):
             self.busy = False
             self.view['busy'] = False
         if value.get('type') == 'view':
             self.view.update(value)
             return dict(self.view)
+        if value.get('type') == 'chat_trajectory':
+            self.view['active_trajectory'] = {key: value[key] for key in ('session_id', 'course_id', 'turn_id', 'count', 'request')
+                                              if key in value}
         return value
 
 

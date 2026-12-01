@@ -167,6 +167,20 @@ def test_real_dsh_question_reads_evidence_then_resumes_and_rejects_bad_quotes(tm
         turn = events[-1]['conversation'][0]
         assert turn['answer'] == 'first answer'
         assert turn['activity'] == ['model', 'read_transcript_spans', 'model']
+        trace = [e for e in events if e['type'] == 'chat_trajectory']
+        assert trace and trace[-1]['count'] == turn['trajectory_count']
+        assert all(e['turn_id'] == turn['id'] and 'text' not in e for e in trace)
+        rows, offset = '', 0
+        while offset is not None:
+            await reopened.command(dict(operation='trajectory', session_id=item['id'], course_id=turn['course_id'],
+                                        turn_id=turn['id'], request='reopened-view', offset=offset))
+            page = events[-1]
+            rows += page['text']
+            offset = page['next_offset']
+        native_events = [json.loads(line) for line in rows.split('\n') if line]
+        assert len(native_events) == turn['trajectory_count']
+        assert native_events[-1]['type'] == 'turn/end'
+        assert any(e['type'].startswith('tool/') for e in native_events)
         assert [event['action'] for event in events if event['type'] == 'chat_activity'] == turn['activity']
         for question in ('Tell me more.', 'Bad quote?', 'Malformed reply?', 'Unknown tool?'):
             await reopened.command(dict(operation='chat', question=question))
@@ -278,12 +292,27 @@ def test_dsh_rechecks_image_permission_and_charges_every_provider_request(tmp_pa
         requests.append(body)
         message = {'role': 'assistant'}
         if len(requests) == 1:
+            message.update(content='', tool_calls=[dict(id='bad-page', type='function', function={
+                'name': 'read_material_page', 'arguments': '{'}), dict(id='lookup', type='function', function={
+                'name': 'search_course_materials', 'arguments': '{"query":"triangle"}'}),
+                dict(id='null-notes', type='function', function={'name': 'read_section_notes', 'arguments': 'null'}),
+                dict(id='list-notes', type='function', function={'name': 'read_section_notes', 'arguments': '["n"]'})])
+        elif len(requests) == 2:
+            assert 'image_url' not in json.dumps(body['messages'])
+            attempt, diagnostic, lookup, null_notes, list_notes = body['messages'][-5:]
+            assert [call['id'] for call in attempt['tool_calls']] == ['bad-page', 'lookup', 'null-notes', 'list-notes']
+            assert [call['function']['arguments'] for call in attempt['tool_calls'][-2:]] == ['null', '["n"]']
+            assert diagnostic['tool_call_id'] == 'bad-page' and 'invalid arguments' in diagnostic['content'].lower()
+            assert 'is_error' not in diagnostic
+            assert lookup['tool_call_id'] == 'lookup' and json.loads(lookup['content'])[0]['id'] == key
+            assert null_notes['tool_call_id'] == 'null-notes' and 'invalid arguments' in null_notes['content'].lower()
+            assert list_notes['tool_call_id'] == 'list-notes' and 'invalid arguments' in list_notes['content'].lower()
             message.update(content='', tool_calls=[dict(id='p', type='function', function={
                 'name': 'read_material_page', 'arguments': json.dumps({'identifier': key})})])
         else:
             message.update(content=json.dumps({'answer': 'Triangle', 'refs': [{'id': key, 'quote': 'triangle'}]}))
         return httpx.Response(200, json={'id': 'offline', 'object': 'chat.completion', 'created': 0,
-            'model': 'deepseek-flash', 'choices': [{'index': 0, 'finish_reason': 'tool_calls' if len(requests)==1 else 'stop',
+            'model': 'deepseek-flash', 'choices': [{'index': 0, 'finish_reason': 'tool_calls' if len(requests)<=2 else 'stop',
                 'message': message}], 'usage': {'prompt_tokens': 100, 'completion_tokens': 20, 'total_tokens': 120}})
 
     class OfflineClient(httpx.AsyncClient):
@@ -312,15 +341,16 @@ def test_dsh_rechecks_image_permission_and_charges_every_provider_request(tmp_pa
             else:
                 with pytest.raises(ValueError, match='许可已关闭'):
                     await run_course_agent(service, job, [])
-            assert len(checks) == 2 and len(image_checks) == 1
-            assert len(requests) == service.budget.calls == (2 if allow_image else 1)
+            assert len(checks) == 3 and len(image_checks) == 1
+            assert len(requests) == service.budget.calls == (3 if allow_image else 2)
         finally:
             await service.close()
     asyncio.run(run())
 
 
 @pytest.mark.p1
-def test_stateless_responses_chat_replays_reasoning_and_tool_results(monkeypatch, dsh_runtime):
+@pytest.mark.parametrize('large_settlement', [False, True])
+def test_stateless_responses_chat_replays_reasoning_and_tool_results(monkeypatch, dsh_runtime, large_settlement):
     import httpx
 
     from linguaflow.knowledge.api import CourseModelService
@@ -328,8 +358,11 @@ def test_stateless_responses_chat_replays_reasoning_and_tool_results(monkeypatch
     from linguaflow.knowledge.schemas import NoteJob
     from linguaflow.model_routes import ModelRoute
 
-    route = ModelRoute('course', 'OpenAI', 'openai', 'https://api.openai.com/v1', 'gpt-6.1-terra', 'offline')
+    route = ModelRoute('course', 'OpenAI', 'openai', 'https://api.openai.com/v1', 'gpt-6.1-terra', 'offline-test-secret')
     answer = {'answer': 'Red and blue.', 'refs': [{'id': 'caption:1', 'quote': 'red spectrum'}]}
+    # One valid model RPC may produce a larger native event when its timed stream
+    # and its final message both carry the same text. Exercise the Python receiver.
+    final_text = json.dumps(answer) + (' ' * 1100000 if large_settlement else '')
     reasoning = {'type': 'reasoning', 'id': 'rs_1', 'summary': [], 'encrypted_content': 'opaque-reasoning-fixture'}
     calls = [{'type': 'function_call', 'id': f'fc_{n}', 'call_id': f'call_{n}',
               'name': 'read_transcript_spans', 'arguments': json.dumps({'ids': [f'caption:{n}']}),
@@ -343,6 +376,11 @@ def test_stateless_responses_chat_replays_reasoning_and_tool_results(monkeypatch
 
         def audit_frame(data):
             assert b'opaque-reasoning-fixture' not in data
+            assert route.base_url.encode() not in data
+            assert route.api_key.encode() not in data
+            frame = json.loads(data)
+            if frame['type'] == 'run':
+                assert frame['model'] == route.model
             return write(data)
         monkeypatch.setattr(process.stdin, 'write', audit_frame)
         return process
@@ -354,6 +392,7 @@ def test_stateless_responses_chat_replays_reasoning_and_tool_results(monkeypatch
         body = json.loads(request.content)
         requests.append(body)
         assert body['store'] is False and 'reasoning.encrypted_content' in body['include']
+        assert not body.get('stream')
         if len(requests) == 1:
             output = [reasoning, *calls]
         else:
@@ -363,11 +402,11 @@ def test_stateless_responses_chat_replays_reasoning_and_tool_results(monkeypatch
             results = {item['call_id']: item['output'] for item in items if item.get('type') == 'function_call_output'}
             assert 'red spectrum' in results['call_1'] and 'blue spectrum' in results['call_2']
             output = [{'type': 'message', 'id': 'msg_2', 'role': 'assistant', 'status': 'completed',
-                       'content': [{'type': 'output_text', 'text': json.dumps(answer), 'annotations': []}]}]
+                       'content': [{'type': 'output_text', 'text': final_text, 'annotations': []}]}]
         return httpx.Response(200, json={'object': 'response', 'id': f'resp_{len(requests)}', 'created_at': 1,
             'model': route.model, 'status': 'completed', 'output': output,
             'usage': {'input_tokens': 80, 'output_tokens': 20, 'total_tokens': 100,
-                      'input_tokens_details': {'cached_tokens': 0}, 'output_tokens_details': {'reasoning_tokens': 5}}})
+                      'input_tokens_details': {'cached_tokens': 7}, 'output_tokens_details': {'reasoning_tokens': 5}}})
 
     class OfflineClient(httpx.AsyncClient):
         def __init__(self, **kwargs):
@@ -379,12 +418,125 @@ def test_stateless_responses_chat_replays_reasoning_and_tool_results(monkeypatch
                    for n, color in enumerate(('red', 'blue'), start=1)}
         service = CourseModelService(route)
         try:
-            assert await run_course_agent(service, NoteJob('id', 'epoch', 0, sources, (), question='Colors?', mode='question'), []) == answer
+            events = []
+            job = NoteJob('id', 'epoch', 0, sources, (), question='Colors?', mode='question')
+            assert await run_course_agent(service, job, on_trajectory=events.append) == answer
+            assert [event['seq'] for event in events] == list(range(events[0]['seq'], events[-1]['seq'] + 1))
+            assert events[-1]['type'] == 'turn/end' and events[-1]['data']['reason']['kind'] == 'completed'
+            header = next(event['data']['header']['config'] for event in events if event['type'] == 'request/header')
+            assert (header['provider'], header['model']) == ('course', route.model)
+            assert [event['data']['callId'] for event in events if event['type'] == 'tool/call'] == ['call_1', 'call_2']
+            settlements = [event['data'] for event in events if event['type'] == 'assistant/message']
+            assert settlements[-1]['message']['content'][0]['text'] == final_text
+            assert [record['chunk']['type'] for record in settlements[-1]['stream']] == [
+                'block-start', 'block-end', 'usage', 'finish']
+            assert [entry['usage'] for entry in settlements] == [
+                dict(inputTokens=73, outputTokens=20, cacheReadTokens=7, reasoningTokens=5, totalTokens=100)] * 2
+            assert 'opaque-reasoning-fixture' not in json.dumps(events)
             assert len(requests) == service.budget.calls == 2
             assert service.budget.tokens == 200 and not service.budget.uncertain
         finally:
             await service.close()
     asyncio.run(scenario())
+
+
+@pytest.mark.p1
+@pytest.mark.parametrize(('bad_args', 'compact'), [('{', False), ('{"ids":"wrong type"}', True)])
+def test_responses_course_tool_corrects_invalid_arguments_before_reading(monkeypatch, dsh_runtime, bad_args, compact):
+    from dataclasses import replace
+
+    from test_knowledge_api import _responses_fixture
+
+    from linguaflow.knowledge.api import LEGACY_ROUTE, CourseModelService
+    from linguaflow.knowledge.dsh_chat import run_course_agent
+    from linguaflow.knowledge.schemas import NoteJob
+
+    route = replace(LEGACY_ROUTE, provider='openai', base_url='https://api.openai.com/v1',
+                    model='gpt-6.1-terra', api_key='offline')
+    answer = {'answer': 'Tuesday.', 'refs': [{'id': 'caption:1', 'quote': 'on Tuesday'}]}
+    def call(call_id, arguments):
+        return {'type': 'function_call', 'id': 'fc_' + call_id, 'call_id': call_id, 'status': 'completed',
+                'name': 'read_transcript_spans', 'arguments': arguments}
+
+    def respond(requests):
+        inputs = requests[-1]['input']
+        body = json.dumps(inputs)
+        if len(requests) == 1:
+            reasoning = {'type': 'reasoning', 'id': 'rs_wrong', 'summary': [],
+                         'encrypted_content': 'opaque' * (3000 if compact else 1)}
+            return [reasoning, call('bad', bad_args)], None
+        assert 'invalid arguments' in body.lower()
+        assert 'is_error' not in body
+        if compact:
+            assert 'Not course evidence' in body and 'opaque' not in body
+        else:
+            assert any(row.get('call_id') == 'bad' and row.get('arguments') == bad_args for row in inputs)
+            assert any(row.get('type') == 'function_call_output' and row.get('call_id') == 'bad' for row in inputs)
+        if len(requests) == 2:
+            assert 'on Tuesday' not in body
+            return [call('fixed', '{"ids":["caption:1"]}')], None
+        assert 'on Tuesday' in body
+        if not compact:
+            receipt = next(row['output'] for row in inputs if row.get('type') == 'function_call_output'
+                           and row.get('call_id') == 'fixed')
+            assert json.loads(receipt)['caption:1']['text'] == 'Meet on Tuesday'
+        return [{'type': 'message', 'role': 'assistant', 'id': 'msg', 'status': 'completed', 'content': [
+            {'type': 'output_text', 'text': json.dumps(answer), 'annotations': []}]}], None
+
+    requests = _responses_fixture(monkeypatch, respond)
+    async def scenario():
+        checks, activity, events = [], [], []
+        service = CourseModelService(route, before_request=lambda: checks.append(True))
+        service.budget.max_requests = 3
+        job = NoteJob('id', 'epoch', 0, {'caption:1': {'kind': 'caption', 'text': 'Meet on Tuesday'}},
+                      (), question='Which day?', mode='question')
+        try:
+            assert await run_course_agent(service, job, on_activity=activity.append, on_trajectory=events.append) == answer
+            assert activity.count('read_transcript_spans') == 1
+            assert len(requests) == service.budget.calls == 3
+            assert len(checks) == len(requests) + int(compact)
+            bad, fixed = [event['data'] for event in events if event['type'] == 'tool/result']
+            assert bad['error']['code'] == 'INVALID_ARGS' and not bad.get('meta')
+            assert fixed['meta']['source_ids'] == ['caption:1']
+        finally:
+            await service.close()
+    asyncio.run(scenario())
+
+
+@pytest.mark.p1
+@pytest.mark.parametrize('arguments', ['null', '[]', '["private-input"]', None, {'private-input': True}, 'omit-field'])
+def test_responses_nonobject_arguments_rejected_by_sdk_do_not_retry_or_run_tools(monkeypatch, dsh_runtime, arguments):
+    from dataclasses import replace
+
+    from test_knowledge_api import _responses_fixture
+
+    from linguaflow.knowledge.api import LEGACY_ROUTE, CourseModelService
+    from linguaflow.knowledge.dsh_chat import run_course_agent
+    from linguaflow.knowledge.schemas import NoteJob
+
+    def respond(requests):
+        assert len(requests) == 1
+        call = {'type': 'function_call', 'name': 'read_section_notes', 'id': 'fc_1', 'call_id': 'c1',
+                'status': 'completed'}
+        if arguments != 'omit-field':
+            call['arguments'] = arguments
+        return [call], None
+
+    requests = _responses_fixture(monkeypatch, respond)
+    async def run():
+        route = replace(LEGACY_ROUTE, provider='openai', base_url='https://api.openai.com/v1',
+                        model='gpt-6.1-terra', api_key='offline')
+        activity = []
+        service = CourseModelService(route)
+        try:
+            with pytest.raises(ValueError, match='JSON 对象') as caught:
+                await run_course_agent(service, NoteJob('id', 'epoch', 0, {}, (), question='Q?', mode='question'),
+                                       on_activity=activity.append)
+            assert 'private-input' not in str(caught.value)
+            assert activity == ['model'] and len(requests) == service.budget.calls == 1
+        finally:
+            await service.close()
+    asyncio.run(run())
 
 
 @pytest.mark.p1

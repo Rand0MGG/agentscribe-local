@@ -19,7 +19,7 @@ def test_six_short_spans_fit_even_with_large_requested_length():
     sources = {f'caption:{i}': {'kind': 'caption', 'text': f'句子 {i}', 'start': i, 'end': i + 1}
                for i in range(6)}
     reader = read_tool('read_transcript_spans', sources)
-    result = json.loads(reader.invoke({'ids': list(sources), 'limit': 4000}))
+    result = reader.invoke({'ids': list(sources), 'limit': 4000})
     assert list(result) == list(sources)
     for key, row in result.items():
         assert row['text'] == sources[key]['text']
@@ -40,9 +40,9 @@ def test_read_remaining_ids_and_offsets_roundtrip_without_skips():
     calls = 0
     while pending:
         ids, offset = pending.pop()
-        raw = reader.invoke({'ids': ids, 'offset': offset, 'limit': 1000000000})
+        result = reader.invoke({'ids': ids, 'offset': offset, 'limit': 1000000000})
+        raw = json.dumps(result, ensure_ascii=False, separators=(',', ':'))
         assert len(raw.encode('utf-8')) <= 5000 and 'private' not in raw
-        result = json.loads(raw)
         calls += 1
         assert calls < 100
         if 'next_id_index' in result:
@@ -82,7 +82,7 @@ def test_third_visual_page_is_deferred_until_first_two_are_sent():
     reader = next(tool for tool in tools if tool.name == 'read_material_page')
 
     def read(key):
-        return json.loads(reader.invoke({'identifier': key}))
+        return reader.invoke({'identifier': key})
 
     assert read('block:1')['page'] == 1 and read('block:2')['page'] == 2
     assert read('block:1')['page'] == 1
@@ -103,13 +103,13 @@ def test_requested_character_window_handles_empty_text_end_and_duplicates():
     sources = {'caption:1': {'kind': 'caption', 'text': '甲乙丙丁'},
                'caption:2': {'kind': 'caption', 'text': ''}}
     reader = read_tool('read_transcript_spans', sources)
-    result = json.loads(reader.invoke({'ids': ['caption:1', 'caption:1', 'caption:2'], 'offset': 1, 'limit': 2}))
+    result = reader.invoke({'ids': ['caption:1', 'caption:1', 'caption:2'], 'offset': 1, 'limit': 2})
     assert result['caption:1']['text'] == '乙丙' and result['caption:1']['next_offset'] == 3
     assert result['caption:2']['text'] == '' and 'next_offset' not in result['caption:2']
-    end = json.loads(reader.invoke({'ids': ['caption:1'], 'offset': 10}))
+    end = reader.invoke({'ids': ['caption:1'], 'offset': 10})
     assert end['caption:1']['text'] == '' and 'next_offset' not in end['caption:1']
-    assert 'error' in json.loads(reader.invoke({'ids': ['caption:1'], 'offset': -1}))
-    assert json.loads(reader.invoke({'ids': []})) == {}
+    assert 'error' in reader.invoke({'ids': ['caption:1'], 'offset': -1})
+    assert reader.invoke({'ids': []}) == {}
 
 
 @pytest.mark.p2
@@ -117,11 +117,11 @@ def test_search_preview_can_locate_end_of_long_utterance_in_one_read():
     text = '前段\n' * 1800 + '末尾记号'
     sources = {'caption:14': {'kind': 'caption', 'start': 28, 'end': 59, 'text': text}}
     search = read_tool('search_transcript_spans', sources)
-    preview = json.loads(search.invoke({'query': ''}))['spans'][0]
+    preview = search.invoke({'query': ''})['spans'][0]
     assert len(preview['preview']) == 80 and '记号' not in preview['preview']
     reader = read_tool('read_transcript_spans', sources)
     args = {'ids': [preview['id']], 'offset': preview['total_chars'] - 4}
-    row = json.loads(reader.invoke(args))['caption:14']
+    row = reader.invoke(args)['caption:14']
     assert row['text'] == '末尾记号' and 'next_offset' not in row
 
 
@@ -139,25 +139,25 @@ def test_note_directory_and_long_notes_can_be_continued():
     start = 0
     seen = []
     while start < len(sections):
-        raw = reader.invoke({'start': start})
-        directory = json.loads(raw)
+        directory = reader.invoke({'start': start})
+        raw = json.dumps(directory, ensure_ascii=False, separators=(',', ':'))
         assert 0 < len(raw.encode()) <= 5000
         seen.extend(directory['sections'])
         following = directory.get('next_start', len(sections))
         assert following > start
         start = following
     assert seen == list(sections)
-    assert json.loads(reader.invoke({'section': '不存在的章节'}))['notes'] == {}
+    assert reader.invoke({'section': '不存在的章节'})['notes'] == {}
     args = {'section': sections[0]}
-    first = json.loads(reader.invoke(args))
+    first = reader.invoke(args)
     assert first['next_id_index'] == 1
     assert first['notes']['n0']['source_ids'] == ['caption:1']
-    assert json.loads(reader.invoke({**args, 'start': 1}))['notes']['next_id_index']['text'] == '最后一句。'
+    assert reader.invoke({**args, 'start': 1})['notes']['next_id_index']['text'] == '最后一句。'
     row = first['notes']['n0']
     text = row['text']
     while 'next_offset' in row:
         assert row['next_offset'] == len(text) > 0
-        row = json.loads(reader.invoke({**args, 'note_id': 'n0', 'offset': row['next_offset']}))['notes']['n0']
+        row = reader.invoke({**args, 'note_id': 'n0', 'offset': row['next_offset']})['notes']['n0']
         text += row['text']
     assert text == notes[0]['text']
     with pytest.raises(ValueError, match='章节'):
