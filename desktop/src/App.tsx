@@ -11,11 +11,21 @@ import { Playback } from './Playback';
 import { LevelMeter, RecordingIsland } from './RecordingIsland';
 import { usePageTransition } from './motion';
 import { useNotifications } from './notifications';
-import { bridge, clock, request, type Bootstrap, type Item, type Page, type Settings, type State, type Method, type RequestArgs, type DeletedItem } from './types';
+import { bridge, clock, request, type Bootstrap, type EventData, type Item, type Page, type Settings, type State, type Method, type RequestArgs, type DeletedItem } from './types';
 
 const blockingCommands = new Set(['recording.new', 'recording.open', 'recording.start', 'recording.stop', 'recording.pause', 'recording.save', 'recording.close_recovered', 'library.refresh', 'library.migrate']);
 
 const emptyPage: Page = { generation: 0, revision: 0, start: 0, total: 0, rows: [] };
+function applyCaption(page: Page, change: EventData['caption'], following: boolean, live: boolean): Page {
+  if (page.generation !== change.generation || change.revision < page.revision) return page;
+  const atTail = following && page.start + page.rows.length === page.total;
+  let rows = page.rows.filter(row => row.id !== change.caption.id);
+  if (change.caption.source && (atTail || rows.length !== page.rows.length)) rows.push(change.caption);
+  rows.sort((a, b) => a.id - b.id);
+  if (live && rows.length > 200) rows = rows.slice(-200);
+  return {...page, rows, revision:change.revision, total:change.total,
+    start:atTail ? Math.max(0, change.total - rows.length) : page.start};
+}
 type Editor = { title: string; initial?: string; save: (name: string) => Promise<unknown> };
 type Confirmation = { title: string; description: string; label: string; run: () => Promise<unknown> };
 const stateLabels: Record<string, string> = { IDLE: '开始聆听', STARTING: '正在启动…', LISTENING: '录音中', PAUSING: '正在暂停…', PAUSED: '已暂停', RESUMING: '正在继续…', STOPPING: '正在收尾…' };
@@ -41,6 +51,7 @@ export function App() {
   const [audioBusy, setAudioBusy] = useState(false), [audioMessage, setAudioMessage] = useState('');
   const dataRef = useRef(data), tail = useRef(true), commands = useRef(new Set<string>());
   const stateGeneration = useRef(0);
+  const pendingPage = useRef<EventData['caption'][] | null>(null);
   const [seekRevision, setSeekRevision] = useState(0);
   const [updatesBusy, setUpdatesBusy] = useState(false);
   const [updateEvent, setUpdateEvent] = useState<any>(null), [updateNotes, setUpdateNotes] = useState(false);
@@ -64,20 +75,31 @@ export function App() {
     catch (e) { setNotice({ text: (e as Error).message, error: true }); }
     finally { commands.current.delete(method); setBusy([...commands.current].some(command => blockingCommands.has(command))); }
   }
-  async function loadPage(start?: number, target?: number) {
-    const generation = dataRef.current?.state.generation;
-    tail.current = start === undefined && target === undefined;
-    if (dataRef.current?.state.state === 'IDLE') {
-      if (target !== undefined) setLocate(target);
-      return;
-    }
+  function setFollowing(value: boolean) {
+    pendingPage.current = null;
+    tail.current = value;
+  }
+  async function loadPage(start?: number) {
+    const generation = stateGeneration.current;
+    const changes: EventData['caption'][] = [];
+    pendingPage.current = changes;
     try {
-      const playbackTarget = start === undefined && target === undefined ? playback.caption_id : null;
-      const result = await request('captions.page', { ...(start !== undefined ? { start } : {}), ...(target !== undefined || playbackTarget !== null ? { locate: target ?? playbackTarget } : {}) });
-      if (result.generation === dataRef.current?.state.generation && generation === result.generation) {
-        setPage(result); if (target !== undefined) setLocate(target);
-      }
-    } catch (e) { setNotice({ text: (e as Error).message, error: true }); }
+      const result = await request('captions.page', start === undefined ? {} : {start});
+      if (pendingPage.current !== changes || result.generation !== generation || generation !== stateGeneration.current) return false;
+      // IPC can deliver a newer live update before the requested snapshot reaches the renderer.
+      const following = start === undefined;
+      const page = changes.reduce((current, change) => change.revision > result.revision
+        ? applyCaption(current, change, following, true) : current, result);
+      tail.current = following;
+      setLocate(null);
+      setPage(page);
+      return true;
+    } catch (e) {
+      if (pendingPage.current === changes) setNotice({ text: (e as Error).message, error: true });
+      return false;
+    } finally {
+      if (pendingPage.current === changes) pendingPage.current = null;
+    }
   }
   useEffect(() => {
     let live = true;
@@ -86,7 +108,7 @@ export function App() {
       if (event === 'state') {
         if (stateGeneration.current !== value.generation) {
           stateGeneration.current = value.generation;
-          tail.current = true; setLocate(null); setPage({ ...emptyPage, generation: value.generation });
+          setFollowing(true); setLocate(null); setPage({ ...emptyPage, generation: value.generation });
           setPlayback({ position: 0, duration: value.playback?.duration || 0, state: 'StoppedState', caption_id: null }); setVolume(value.playback?.volume ?? 100); setSeconds(0);
         }
         if (value.state === 'IDLE' && value.has_audio && value.playback) { const duration = value.playback.duration; setPlayback(old => ({ ...old, duration })); }
@@ -117,15 +139,15 @@ export function App() {
         if (value.busy) setAudioMessage('正在检查音频来源…');
         else if (value.error) setAudioMessage(`刷新失败，原列表保留：${value.error}`);
       }
-      if (event === 'captions' && value.generation === stateGeneration.current) setPage(value);
-      if (event === 'caption') setPage(old => {
-        if (old.generation !== value.generation) return old;
-        let rows = old.rows.filter(row => row.id !== value.caption.id);
-        if (value.caption.source && (tail.current || old.rows.some(row => row.id === value.caption.id))) rows.push(value.caption);
-        rows.sort((a, b) => a.id - b.id);
-        if (dataRef.current?.state.state !== 'IDLE' && rows.length > 200) rows = rows.slice(-200);
-        return { ...old, rows, revision: value.revision, total: value.total, start: tail.current ? Math.max(0, value.total - rows.length) : old.start };
-      });
+      if (event === 'captions' && value.generation === stateGeneration.current) {
+        pendingPage.current = null;
+        setPage(value);
+      }
+      if (event === 'caption' && value.generation === stateGeneration.current) {
+        pendingPage.current?.push(value);
+        const following = tail.current, liveRecording = dataRef.current?.state.state !== 'IDLE';
+        setPage(old => applyCaption(old, value, following, liveRecording));
+      }
       if (event === 'migration') setNotice({ text: typeof value.progress === 'number' ? `正在迁移录音… ${Math.round(value.progress)}%` : String(value.progress), busy: value.busy }, 'migration');
       if (event === 'notice') setNotice(value);
       if (event === 'diagnostic' || event === 'stage') setDiagnostics(old => [...old.slice(-499), `${new Date().toLocaleTimeString()}  ${event === 'stage' ? `${value.name}：${value.value}` : value}`]);
@@ -134,11 +156,11 @@ export function App() {
         offeredGuidance.current = true;
         if (value.missing.some((row: string) => row.startsWith('识别模型：') || row.startsWith('翻译模型：'))) setGuidance(value.missing);
       }
-      if (event === 'caption-location' && value.page.generation === dataRef.current?.state.generation) { tail.current = false; setSection('recording'); setPage(value.page); setLocate(value.identifier); }
+      if (event === 'caption-location' && value.page.generation === stateGeneration.current) { setFollowing(false); setSection('recording'); setPage(value.page); setLocate(value.identifier); }
       if (event === 'clock') setSeconds(value.seconds);
       if (event === 'level') setLevel(value);
       if (event === 'playback') {
-        if (value.seek) { tail.current = true; setLocate(null); setSeekRevision(old => old + 1); }
+        if (value.seek) { setFollowing(true); setLocate(null); setSeekRevision(old => old + 1); }
         setPlayback(old => ({ ...old, ...value, ...(scrubbing.current ? { position: old.position, caption_id: old.caption_id } : {}) }));
       }
     });
@@ -237,7 +259,7 @@ export function App() {
             ...(state.item ? actions(state.item) : []),
           ]} />
         </div></header>
-        <Captions seekRevision={seekRevision} visible={section === 'recording'} interaction={data.interaction} page={page} state={state} position={playback.state === 'StoppedState' && playback.position === 0 ? -1 : playback.position} onPage={loadPage} onSeek={milliseconds => perform('playback.seek', { milliseconds, play: true })} locate={locate} onFollow={value => { tail.current = value; }} summary={state.draft ? <div className="pending-summary"><h2>准备开始录音</h2><p>点击下方开始按钮，即可聆听。</p><p>音频来源 · {data.devices.find(row => row.id === data.device?.[0] && row.loopback === data.device?.[1])?.name || '请选择音频来源'}</p><p>语言 · {String(data.settings.source)}{data.settings.translate ? ` → ${data.settings.target}` : ' · 仅识别原文'}</p><p>保存到 · {data.library.folders.find(row => row.id === state.draft?.folder)?.name}</p><small>下方图标调整设置 · 顶部标题修改名称</small></div> : undefined} />
+        <Captions seekRevision={seekRevision} visible={section === 'recording'} interaction={data.interaction} page={page} state={state} position={playback.state === 'StoppedState' && playback.position === 0 ? -1 : playback.position} onPage={loadPage} onSeek={milliseconds => perform('playback.seek', { milliseconds, play: true })} locate={locate} onFollow={setFollowing} summary={state.draft ? <div className="pending-summary"><h2>准备开始录音</h2><p>点击下方开始按钮，即可聆听。</p><p>音频来源 · {data.devices.find(row => row.id === data.device?.[0] && row.loopback === data.device?.[1])?.name || '请选择音频来源'}</p><p>语言 · {String(data.settings.source)}{data.settings.translate ? ` → ${data.settings.target}` : ' · 仅识别原文'}</p><p>保存到 · {data.library.folders.find(row => row.id === state.draft?.folder)?.name}</p><small>下方图标调整设置 · 顶部标题修改名称</small></div> : undefined} />
         {showDiagnostics && <pre className="diagnostics" aria-label="诊断记录">{diagnostics.join('\n') || '暂无运行记录'}</pre>}
         <Transport active={active} playback={!active && state.has_audio}>{geometry => <>
           {!active && state.has_audio && <Playback maxVolume={state.playback?.supports_gain === false ? 100 : 300} geometry={geometry} position={playback.position} duration={playback.duration} playing={playback.state === 'PlayingState'} disabled={data.no_audio || busy} volume={volume}
@@ -276,6 +298,7 @@ export function App() {
     {searchOpen && state.item && <CaptionSearch key={state.generation} identifier={state.item.id} generation={state.generation}
       onClose={() => setSearchOpen(false)} onLocate={(result, id) => {
         if (result.generation !== dataRef.current?.state.generation) return;
+        setFollowing(false);
         setPage(result); setLocate(id); setSearchOpen(false);
       }} />}
 
