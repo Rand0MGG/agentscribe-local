@@ -20,7 +20,11 @@ def _version(info):
 
 
 def _file_version(info):
-    return (*_version(info), info.st_ctime_ns)
+    # On Windows 3.12+ stat(path) reports creation time as ctime, but
+    # fstat(fd) can report NT change time. Use the same clock for both.
+    stamp = (getattr(info, 'st_birthtime_ns', info.st_ctime_ns)
+             if os.name == 'nt' else info.st_ctime_ns)
+    return (*_version(info), stamp)
 
 
 class Directory:
@@ -182,7 +186,7 @@ class Directory:
             yield backup
             if self.file_version(target) != published:
                 raise OSError('目标文件在核验期间发生变化，请重新选择导出位置。')
-            if self.file_version(backup) != (*displaced, displaced_info.st_ctime_ns):
+            if self.file_version(backup) != _file_version(displaced_info):
                 raise OSError('原文件在导出期间发生变化，请重新选择导出位置。')
         except BaseException:
             try:

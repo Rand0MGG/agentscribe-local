@@ -244,6 +244,17 @@ def test_receipt_failure_keeps_subsequent_save_and_reports_previous_file(tmp_pat
 
 
 @pytest.mark.p0
+@pytest.mark.skipif(os.name != 'nt', reason='Windows path and file-handle timestamps')
+def test_windows_named_and_open_versions_agree_after_replacement(tmp_path):
+    target = tmp_path / 'backup.txt'
+    target.write_bytes(b'original')
+    published = recording_export._write_text(target, 'replacement')
+    with Directory(tmp_path) as directory, directory._movable_windows(target.name) as locked:
+        assert storage_io._file_version(os.fstat(locked.fileno())) == published.version
+        assert directory.file_version(target.name) == published.version
+
+
+@pytest.mark.p0
 @pytest.mark.skipif(os.name != 'nt', reason='Windows handle-based no-replace recovery')
 def test_windows_restore_preserves_file_created_during_recovery(tmp_path, monkeypatch):
     target = tmp_path / 'result.txt'
