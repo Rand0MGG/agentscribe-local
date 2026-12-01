@@ -11,7 +11,15 @@ module.exports = async function checkLivePaging(app, page, root, passed) {
   const emit = (event, data) => app.evaluate(({BrowserWindow}, message) => {
     BrowserWindow.getAllWindows().find(w => !w.webContents.getURL().includes('#')).webContents.send('desktop:event', message);
   }, {event, data});
-  const delta = (id, total, revision) => emit('caption', {generation, revision, total, caption: rows[id - 1]});
+  await page.evaluate(() => {
+    window.unsubscribePagingProbe = window.agentScribe.subscribe(({event, data}) => {
+      if (event === 'caption') window.pagingProbeRevision = data.revision;
+    });
+  });
+  async function delta(id, total, revision) {
+    await emit('caption', {generation, revision, total, caption: rows[id - 1]});
+    await page.waitForFunction(rev => window.pagingProbeRevision === rev, revision);
+  }
   const paint = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   const transcript = page.locator('.caption-scroll');
   const latest = page.getByRole('button', {name:'回到最新字幕并恢复自动跟随'});
@@ -74,7 +82,11 @@ module.exports = async function checkLivePaging(app, page, root, passed) {
     await latest.waitFor();
     await transcript.press('End');
     await latest.waitFor({state:'hidden'});
+    // A second End at the actual bottom does not generate another scroll event.
+    await paint();
+    await transcript.press('End');
     await delta(803, 803, 4);
+    await transcript.locator('[data-caption="803"]').waitFor({state:'attached'});
     await expectRange(604);
     await transcript.press('Home');
     await latest.waitFor();
@@ -82,6 +94,11 @@ module.exports = async function checkLivePaging(app, page, root, passed) {
     await expectRange(604);
     passed.push('Old page End, failed and delayed tail reloads, live tail End and paused following preserve continuous captions');
   } finally {
+    await page.evaluate(() => {
+      window.unsubscribePagingProbe();
+      delete window.unsubscribePagingProbe;
+      delete window.pagingProbeRevision;
+    });
     await app.evaluate(() => { globalThis.pagingProbe.restore(); delete globalThis.pagingProbe; });
     await emit('state', state);
     await emit('captions', captions);

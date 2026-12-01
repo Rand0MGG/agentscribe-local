@@ -90,6 +90,16 @@ export function Captions({ seekRevision = 0, visible = true, page, state, positi
     followFrame.current = requestAnimationFrame(step);
   }
   function stopFollowing() { following.current = false; onFollow(false); setFollow(false); cancelAnimationFrame(followFrame.current); followFrame.current = 0; remember(); updateReturnIndicator(); }
+  function resumeAtTail() {
+    const area = container.current;
+    if (!active || !atTail || !area || area.scrollHeight - area.scrollTop - area.clientHeight >= 3) return false;
+    if (!following.current) {
+      following.current = true;
+      onFollow(true);
+      setFollow(true);
+    }
+    return true;
+  }
   async function returnToTarget() {
     humanScroll.current = false;
     if (active && !await onPage()) return;
@@ -190,16 +200,14 @@ export function Captions({ seekRevision = 0, visible = true, page, state, positi
           && (event.key === 'Home' || event.key === 'End')) {
         event.preventDefault();
         event.currentTarget.scrollTop = event.key === 'Home' ? 0 : event.currentTarget.scrollHeight;
+        if (event.key === 'End' && resumeAtTail()) return;
       }
       stopFollowing();
     }}
     onScroll={() => {
       if (!following.current) remember();
       updateReturnIndicator();
-      if (!humanScroll.current || !container.current) return;
-      if (active && atTail && !following.current && container.current.scrollHeight - container.current.scrollTop - container.current.clientHeight < 3) {
-        following.current = true; setFollow(true); onFollow(true);
-      }
+      if (humanScroll.current) resumeAtTail();
     }}>
     <div className="caption-body" ref={body}>
       {active && page.start > 0 && <Button variant="quiet" onClick={() => { humanScroll.current = false; stopFollowing(); onPage(Math.max(0, page.start - 200)); }}>较早的字幕</Button>}
