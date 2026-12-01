@@ -55,6 +55,10 @@ def course_for_folder(library, folder_id, create=False):
             term_text(row['canonical'])
             for alias in row.get('aliases', []):
                 term_text(alias)
+        if 'material_recipient' in data:
+            from .permissions import migrate_grants
+            migrate_grants(data, 'material_recipient', 'material_cloud', 'material_images_cloud')
+            write_json(library.root, path, data)
     elif create:
         marker = directory / library.folder_file
         stable_id = read_json(marker).get('id', '') if marker.is_file() else ''

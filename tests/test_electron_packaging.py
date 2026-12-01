@@ -21,6 +21,8 @@ def test_packaged_electron_keeps_tracked_main_process_dependencies(tmp_path, mon
     (frontend / 'electron').mkdir(parents=True)
     (frontend / 'src').mkdir()
     (frontend / 'dist').mkdir()
+    (frontend / 'dsh').mkdir()
+    (frontend / 'dsh/package-lock.json').write_text('{"packages":{}}')
     (frontend / 'node_modules/marked').mkdir(parents=True)
     (frontend / 'node_modules/marked/package.json').write_text('{"name":"marked","version":"18.1.2"}')
     (frontend / 'node_modules/marked/LICENSE').write_text('MIT fixture')
@@ -32,6 +34,9 @@ def test_packaged_electron_keeps_tracked_main_process_dependencies(tmp_path, mon
     (frontend / 'package-lock.json').write_text(json.dumps({'packages': {}}))
     (frontend / 'src/App.tsx').write_text('export {};')
     (frontend / 'dist/index.html').write_text('<html>isolated built UI</html>')
+    (frontend / 'dist/dsh-host.cjs').write_text('/* built course host fixture */')
+    (frontend / 'dist/dsh-licenses').mkdir()
+    (frontend / 'dist/dsh-licenses/LICENSE').write_text('fixture upstream license')
     modules = {'main.cjs': "module.exports=require('./window-layout.cjs');",
                'window-layout.cjs': 'exports.isSplitLayout=()=>false;',
                'preload.cjs': 'module.exports={};', 'service.cjs': 'module.exports={};',
@@ -62,6 +67,8 @@ def test_packaged_electron_keeps_tracked_main_process_dependencies(tmp_path, mon
     assert (target / 'node_modules/marked/LICENSE').read_text() == 'MIT fixture'
     manifest = json.loads((target / 'frontend-manifest.json').read_text())
     assert manifest['files']['electron/window-layout.cjs'] == digest(target / 'electron/window-layout.cjs')
+    assert manifest['files']['dist/dsh-host.cjs'] == digest(frontend / 'dist/dsh-host.cjs')
+    assert manifest['files']['dist/dsh-licenses/LICENSE'] == digest(frontend / 'dist/dsh-licenses/LICENSE')
 
 
 @pytest.mark.p1

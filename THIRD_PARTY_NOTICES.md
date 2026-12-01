@@ -36,8 +36,8 @@ No model weights are distributed in this repository. Dependency and model licens
 
 The `knowledge` extra installs SDK/parser/credential libraries into the desktop environment; no new model weights are bundled. Installed metadata checked on 2026-10-08 identifies:
 
-- Deep Agents 0.7.23: https://github.com/langchain-ai/deepagents — MIT, Python >=3.11.
-- langchain-deepseek 1.1.1 and LangChain/LangGraph: https://github.com/langchain-ai/langchain and https://github.com/langchain-ai/langgraph — MIT.
+- DeepSeek Harness and Cordis: https://github.com/deepseek-ai/deepseek-harness — the Electron desktop payload includes the JavaScript agent loop and its selected services for course questions, conversations and post-class note review. The build pins the components in `desktop/dsh/package-lock.json` and ships the bundled package inventory and license texts in `desktop/dist/dsh-licenses/`.
+- langchain-deepseek, langchain-openai and langchain-core: https://github.com/langchain-ai/langchain — MIT.
 - pypdf 6.19.0: https://github.com/py-pdf/pypdf — BSD-3-Clause.
 - keyring 25.7.0: https://github.com/jaraco/keyring — MIT.
 - Transitive OpenAI SDK 3.26.0 uses Apache-2.0; Pydantic 2.13.5 and LangSmith 0.14.4 use MIT. They are SDK dependencies; their presence does not enable OpenAI model calls or LangSmith tracing.

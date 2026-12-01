@@ -1,5 +1,5 @@
 """Course attachment and cancellation shared by both desktop clients."""
-from .session import read_manifest
+from .session import has_notes_grant, read_manifest
 
 
 class KnowledgeState:
@@ -26,7 +26,7 @@ class KnowledgeState:
 
 
 def should_attach(library, item, *, enabled, force=False):
-    return bool(enabled and item and (force or read_manifest(library, item['id'])['notes_cloud']))
+    return bool(enabled and item and (force or has_notes_grant(read_manifest(library, item['id']))))
 
 
 def cancel_task(client, operation):

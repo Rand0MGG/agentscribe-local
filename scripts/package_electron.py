@@ -60,7 +60,8 @@ def copy_electron(root, destination, downloads, target):
     names = subprocess.check_output(['git', '-C', str(root), 'ls-files', '-z', '--', 'desktop', 'packaging/electron',
                                       'scripts/package_electron.py'], encoding='utf-8').split('\0')
     source_files = {name: digest(root / name) for name in names if name}
-    for required in ('desktop/package-lock.json', 'desktop/electron/main.cjs', 'desktop/src/App.tsx'):
+    for required in ('desktop/package-lock.json', 'desktop/dsh/package-lock.json',
+                     'desktop/electron/main.cjs', 'desktop/src/App.tsx'):
         if required not in source_files:
             raise ValueError('前端源码尚未纳入版本控制，不能封存安装包：' + required)
     lock = json.loads((frontend / 'package-lock.json').read_text())
@@ -80,6 +81,9 @@ def copy_electron(root, destination, downloads, target):
         licenses[relative.removeprefix('node_modules/').replace('/', '__')] = files
     subprocess.run(['npm.cmd' if sys.platform == 'win32' else 'npm', 'run', 'build'], cwd=frontend, check=True,
                    env={**os.environ, 'AGENTSCRIBE_DESKTOP_PYTHON': sys.executable})
+    if not (frontend / 'dist/dsh-host.cjs').is_file() or not any(
+            p.is_file() for p in (frontend / 'dist/dsh-licenses').glob('**/*')):
+        raise ValueError('课程对话运行组件或第三方许可缺失，请重新构建桌面前端。')
     if any(digest(root / name) != value for name, value in source_files.items()):
         raise ValueError('前端源码在构建期间变化，未封存。')
     destination.mkdir()

@@ -1,6 +1,7 @@
 """Page reading provenance and coverage; native evidence is never replaced by model prose."""
 from dataclasses import asdict
 
+from ..model_routes import LEGACY_ROUTE
 from .files import checked_path, material_cache, read_json, write_json
 from .glossary import term_text
 from .rendering import RENDER_VERSION, image_bytes
@@ -29,12 +30,19 @@ def load_readings(library, course_path, document_id, checks=None):
     return cache
 
 
-def reading_key(block, image_hash):
-    return fingerprint([READING_VERSION, RENDER_VERSION, DEFAULT_TEXT_MODEL, asdict(block), image_hash])
+def reading_key(block, image_hash, source_model=None):
+    # Existing page files used a bare DeepSeek model ID. New files bind the producing
+    # connection, independently of which model is selected when the page is reopened.
+    return fingerprint([READING_VERSION, RENDER_VERSION, source_model or DEFAULT_TEXT_MODEL, asdict(block), image_hash])
 
 
 def validate_reading(block, row, image_hash):
-    if (row.get('id') != block.id or row.get('key') != reading_key(block, image_hash)
+    source_model = row.get('source_model')
+    if 'source_model' in row and (not isinstance(source_model, dict)
+            or set(source_model) != {'connection_id', 'provider', 'base_url', 'model'}
+            or not all(isinstance(value, str) and value for value in source_model.values())):
+        raise ValueError('本页阅读的模型来源无效，请重新阅读。')
+    if (row.get('id') != block.id or row.get('key') != reading_key(block, image_hash, source_model)
             or row.get('hash') != fingerprint(row.get('result'))):
         raise ValueError('本页阅读与课件版本不一致，请重新阅读。')
     result = row['result']
@@ -59,8 +67,11 @@ def validate_reading(block, row, image_hash):
     return result
 
 
-def save_reading(library, course_path, block, image_hash, result):
-    row = {'id': block.id, 'key': reading_key(block, image_hash), 'hash': fingerprint(result), 'result': result}
+def save_reading(library, course_path, block, image_hash, result, route=LEGACY_ROUTE):
+    source_model = {'connection_id': route.connection_id, 'provider': route.provider,
+                    'base_url': route.base_url, 'model': route.model}
+    row = {'id': block.id, 'key': reading_key(block, image_hash, source_model), 'source_model': source_model,
+           'hash': fingerprint(result), 'result': result}
     validate_reading(block, row, image_hash)
     write_json(library.root, reading_path(library, course_path, block.document_id, block.page), row)
 

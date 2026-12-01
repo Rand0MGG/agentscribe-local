@@ -2,22 +2,26 @@
 import asyncio
 import json
 import os
+import sqlite3
 import sys
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from threading import Thread
 
+from .. import diagnostic_log
+from ..api_connections import LEGACY_ROUTE, APIConnections
 from ..core import Caption
 from ..library import Library
-from .api import DeepSeekService, save_credential
+from .api import CourseModelService, model_identity
+from .dsh_chat import evidence_scope, host_script, run_course_agent
 from .files import FileChecks, checked_path, local_path, material_cache, read_json, write_json, write_text
 from .glossary import compile_context, term_text
-from .harness import run_agent
 from .materials import course_for_folder, import_document, locate_course, read_blocks
+from .permissions import LEGACY_RECIPIENT, allowed, recipient, set_grants
 from .readings import load_readings, save_reading, validate_reading, visual_blocks
 from .rendering import image_bytes, page_images, render_material
 from .retrieval import markdown
 from .schemas import Term, fingerprint
-from .session import read_manifest, write_manifest
+from .session import has_notes_grant, read_manifest, write_manifest
 from .storage import KnowledgeStore
 
 
@@ -27,8 +31,9 @@ def emit(value):
 
 
 class KnowledgeWorker:
-    def __init__(self, notify=emit):
+    def __init__(self, notify=emit, connections=None):
         self.notify = notify
+        self.connections = connections if connections is not None else APIConnections()
         self.library = self.item = self.store = None
         self.course_path = self.course = None
         self.blocks = []
@@ -81,21 +86,37 @@ class KnowledgeWorker:
         self.checked_materials = (checks, identity) if checks and not self.material_error else None
 
     def view(self):
+        # Local notes, source previews and export still work when a connection store is unavailable.
+        try:
+            route = self.connections.current()
+            model_error = ''
+        except (OSError, ValueError, sqlite3.Error):
+            route = None
+            model_error = '无法读取 API 配置，请打开 API 管理检查连接。'
+        target = recipient(route)
+        notes_allowed = self.notes_allowed(target)
+        course = self.scoped_course(target)
         view = self.store.view()
         refs = {ref['id'] for note in view['notes'] for ref in note.get('refs', [])}
         captions = {key: row for key, row in view['sources'].items() if row['kind'] == 'caption'}
         if captions:
             refs.add(max(captions, key=lambda key: captions[key]['event_seq']))
         view['sources'] = {key: row for key, row in view['sources'].items() if key in refs}
-        value = {'type': 'view', 'manifest': self.manifest, **view, 'material_error': self.material_error,
+        manifest = {key: value for key, value in self.manifest.items() if key != 'cloud_grants'}
+        value = {'type': 'view', 'manifest': {**manifest, 'notes_cloud': notes_allowed}, **view,
+                     'material_error': self.material_error, 'model_target': target, 'model_error': model_error,
+                     'model_name': route.name if route else '', 'model_id': route.model if route else '',
+                     'model_connection_id': route.connection_id if route else '', 'model_base_url': route.base_url if route else '',
                      'reading_coverage': self.coverage,
-                     'automatic_paused': bool(self.manifest['notes_cloud']) and (not self.automatic or self.last_error),
+                     'automatic_paused': notes_allowed and (not self.automatic or self.last_error),
                      'course_options': [{'id': row['id'], 'name': self.library.folder_label(row['id'])}
                                         for row in self.library.index['folders']],
                      'course_folder_id': next((row['id'] for row in self.library.index['folders'] if self.course_path
                         and self.library.directory(row['id']) == local_path(self.course_path.parent.parent)), ''),
                      'busy': self.task is not None and not self.task.done()}
-        digest = fingerprint([self.course, self.material_error, [(row.id, row.version) for row in self.blocks]])
+        if host_script().is_file():
+            value['conversation'] = self.store.conversation(self.manifest['course_id'])
+        digest = fingerprint([course, target, self.material_error, [(row.id, row.version) for row in self.blocks]])
         if digest != self.last_view_course:
             rendered = {}
             for row in (self.course or {}).get('documents', []):
@@ -113,25 +134,43 @@ class KnowledgeWorker:
                     block['preview_image_path'] = str(checked_path(self.library.root,
                         material_cache(self.library, self.course_path, rendered[block['document_id']]) /
                         'pages' / f'page-{block["page"]:04d}.png'))
-            value.update(course=self.course, blocks=display)
+            value.update(course=course, blocks=display)
             self.last_view_course = digest
         self.notify(value)
 
-    def course_version(self):
-        return fingerprint([self.course or {}, [(row.id, row.version) for row in self.blocks]])
+    def scoped_course(self, target):
+        if self.course is None:
+            return None
+        course = {key: value for key, value in self.course.items() if key != 'cloud_grants'}
+        if target != LEGACY_RECIPIENT:
+            for field in ('material_cloud', 'material_images_cloud'):
+                course[field] = allowed(self.course, field, target)
+        return course
 
-    def authorize(self, operation, course_id=None, job=None, checks=None):
+    def course_version(self, route=LEGACY_ROUTE):
+        return fingerprint([self.scoped_course(recipient(route)) or {}, [(row.id, row.version) for row in self.blocks]])
+
+    def notes_allowed(self, target):
+        return allowed(self.manifest, 'notes_cloud', target)
+
+    def images_allowed(self, target):
+        return allowed(self.course, 'material_cloud', target) and allowed(self.course, 'material_images_cloud', target)
+
+    def authorize(self, operation, course_id=None, job=None, checks=None, route=None):
         """Read the current consent before dispatch, including every harness model turn."""
         self.identity()
         if self.task is not None and self.task.cancelling():
             raise asyncio.CancelledError
         if course_id is not None and self.manifest['course_id'] != course_id:
             raise ValueError('课程关联已变化，未发起后续模型请求。')
+        current = self.connections.current()
+        if route is not None and model_identity(current) != model_identity(route):
+            raise ValueError('所选 API 连接或模型已变化，请重新开始任务。')
+        target = recipient(current)
         if operation == 'extract':
-            if (not self.course or not self.course.get('material_cloud', False)
-                    or not self.course.get('material_images_cloud', False)):
+            if not self.images_allowed(target):
                 raise ValueError('课件上传许可已关闭，未发起模型请求。')
-        elif not self.manifest['notes_cloud']:
+        elif not self.notes_allowed(target):
             raise ValueError('笔记上传许可已关闭，未发起模型请求。')
         if job is not None:
             self.sync_materials(checks)
@@ -140,6 +179,8 @@ class KnowledgeWorker:
             _, saved = self.library.load(self.item)
             self.store.verify_saved(saved)
             self.store.validate_job(job)
+            if operation == 'chat' and job.course_version != self.course_version(current):
+                raise ValueError('课程资料或许可已变化，请重新提问。')
 
     def cancel(self):
         if self.task is not None and not self.task.done() and not self.task.cancelling():
@@ -166,7 +207,7 @@ class KnowledgeWorker:
             if value.get('live') is not None:
                 self.store.live_snapshot([Caption(**row) for row in value['live']])
             self.sync_materials()
-            self.automatic = bool(self.manifest['notes_cloud']) and not self.material_error
+            self.automatic = has_notes_grant(self.manifest) and not self.material_error
             self.view()
             return
         if self.store is None:
@@ -183,6 +224,12 @@ class KnowledgeWorker:
             return
         if operation == 'cancel':
             self.cancel()
+            if self.task is not None and not self.task.done():
+                try:
+                    await self.task
+                    return  # The task reports completion after releasing its resources.
+                except asyncio.CancelledError:
+                    pass  # Cancelled before its coroutine entered the cleanup block.
             self.notify({'type': 'status', 'message': '课程任务已取消；点击更新笔记可继续自动更新，已保存内容保留。', 'busy': False})
             return
         self.identity()
@@ -212,27 +259,29 @@ class KnowledgeWorker:
                          'terms_version': fingerprint(value['terms'])})
             self.view()
         elif operation == 'permission':
+            if type(value.get('materials')) is not bool or type(value.get('notes')) is not bool:
+                raise ValueError('上传许可格式无效，请重新确认。')
+            target = recipient(self.connections.current())
+            if (value.get('model_target', LEGACY_RECIPIENT) != target
+                    or (value['notes'] or value['materials']) and not target):
+                raise ValueError('API 连接已变化，请刷新课程资料后重新确认上传许可。')
             self.cancel()
             if self.course:
-                self.course['material_cloud'] = bool(value['materials'])
-                self.course['material_images_cloud'] = bool(value['materials'])
+                set_grants(self.course, target, material_cloud=value['materials'], material_images_cloud=value['materials'])
                 write_json(self.library.root, self.course_path, self.course)
             elif value['materials']:
                 raise ValueError('课程资料不可用，请恢复或重新关联后再允许课件上传。')
-            self.manifest['notes_cloud'] = bool(value['notes'])
+            set_grants(self.manifest, target, notes_cloud=value['notes'])
             write_manifest(self.library, self.manifest)
-            self.automatic = self.manifest['notes_cloud'] and not self.material_error
+            self.automatic = has_notes_grant(self.manifest) and not self.material_error
             self.last_error = False
             self.view()
-        elif operation == 'credential':
-            save_credential(value['value'])
-            self.last_error = False
-            self.notify({'type': 'status', 'message': '密钥已保存到系统凭据存储。', 'busy': False})
         elif operation == 'associate':
             self.cancel()
             self.course_path, self.course = course_for_folder(self.library, value['folder_id'], create=True)
             self.manifest['course_id'] = self.course['id']
             self.manifest['notes_cloud'] = False
+            self.manifest.pop('cloud_grants', None)
             self.manifest['asr_context'] = compile_context((Term(**row) for row in self.course['terms']),
                 ((row['id'], row['version']) for row in self.course['documents'])).to_dict()
             write_manifest(self.library, self.manifest)
@@ -258,7 +307,7 @@ class KnowledgeWorker:
                 raise ValueError('课件资料不可用，请恢复原件或重新导入；已有内容保留。')
             self.task = asyncio.create_task(self.preview_task())
             self.notify({'type': 'status', 'message': '正在本机准备原页，不上传课件，可取消。', 'busy': True, 'operation': 'preview'})
-        elif operation in ('extract', 'notes', 'organize', 'question'):
+        elif operation in ('extract', 'notes', 'organize', 'question', 'chat'):
             self.start_task(operation, value.get('question', ''), value.get('section', ''))
         elif operation == 'view':
             self.sync_materials()
@@ -269,20 +318,29 @@ class KnowledgeWorker:
     def start_task(self, operation, question='', section=''):
         if self.task is not None and not self.task.done():
             raise ValueError('已有课程任务正在处理，请等待或取消。')
-        if operation == 'extract' and not self.course.get('material_images_cloud', False):
-            raise ValueError('请先允许将本课程的课件页面图像和文字发送给 DeepSeek。')
-        if operation != 'extract' and not self.manifest['notes_cloud']:
-            raise ValueError('请先允许将本段录音的已保存定稿文字和相关课件发送给 DeepSeek。')
+        if operation == 'chat':
+            if not host_script().is_file():
+                raise ValueError('课程对话组件缺失，请重新构建桌面端或修复安装。')
+            if not isinstance(question, str) or not question.strip() or len(question) > 800:
+                raise ValueError('请输入不超过 800 个字符的课程问题。')
+        route = self.connections.current()
+        if route is None:
+            raise ValueError('请先在 API 管理中选择课程模型。')
+        target = recipient(route)
+        if operation == 'extract' and not self.images_allowed(target):
+            raise ValueError('请先允许将本课程的课件页面图像和文字发送给所选 API 连接。')
+        if operation != 'extract' and not self.notes_allowed(target):
+            raise ValueError('请先允许将本段录音的已保存定稿文字和相关课件发送给所选 API 连接。')
         self.sync_materials()
         if self.material_error:
             raise ValueError('课程资料不可用或校验失败，请恢复原件或重新关联课程；原笔记保留。')
-        if operation != 'extract' and any(not row['complete'] for row in self.coverage.values()):
+        if operation in ('notes', 'organize') and any(not row['complete'] for row in self.coverage.values()):
             raise ValueError('课件尚未完成全页视觉读取，请先点击“完整阅读并提取术语”；原笔记保留。')
         self.last_started = asyncio.get_running_loop().time()
         self.last_error = False
         if operation == 'notes':
             self.automatic = True
-        self.task = asyncio.create_task(self.cloud_task(operation, question, section))
+        self.task = asyncio.create_task(self.cloud_task(operation, question, section, route))
         self.notify({'type': 'status', 'message': '正在处理课程资料，可取消。', 'busy': True, 'operation': operation})
 
     async def import_task(self, folder_id, path):
@@ -322,46 +380,69 @@ class KnowledgeWorker:
         finally:
             self.notify({'type': 'idle', 'busy': False})
 
-    async def cloud_task(self, operation, question, section=''):
+    async def cloud_task(self, operation, question, section, route):
         service = None
         checks = FileChecks(self.library.root)
+        completion = {'type': 'idle', 'busy': False}
         try:
-            self.authorize(operation)
+            self.authorize(operation, route=route)
             self.sync_materials(checks)
             if self.material_error:
                 raise ValueError('课程资料不可用或校验失败，请恢复后重试；没有发起模型请求。')
             _, persisted = self.library.load(self.item)
             self.store.verify_saved(persisted)
-            course_version = self.course_version()
+            course_version = self.course_version(route)
             job = None
             if operation != 'extract':
-                job = self.store.make_job(course_version, question, 'notes' if operation == 'notes' else operation, section)
+                job = self.store.make_job(course_version, question, 'question' if operation == 'chat' else operation, section)
                 if job is None:
                     self.notify({'type': 'status', 'message': '暂无可更新内容；需要已保存的定稿原文。', 'busy': False})
                     return
+                if job.mode == 'question':
+                    job = replace(job, visual_coverage=(sum(row['read'] for row in self.coverage.values()),
+                                                        sum(row['total'] for row in self.coverage.values())))
             course_id = self.manifest['course_id']
-            service = DeepSeekService(notify=lambda usage: self.notify({'type': 'usage', **usage}),
-                before_request=lambda: self.authorize(operation, course_id, job, checks),
-                before_image_request=lambda: self.authorize('extract', course_id, job, checks),
+            service = CourseModelService(route=route, resolve=self.connections.resolve,
+                notify=lambda usage: self.notify({'type': 'usage', **usage}),
+                before_request=lambda: self.authorize(operation, course_id, job, checks, route),
+                before_image_request=lambda: self.authorize('extract', course_id, job, checks, route),
                 page_count=sum(row.evidence_type == 'native' for row in self.blocks) if operation == 'extract' else 0,
-                images_enabled=bool(self.course and self.course.get('material_images_cloud', False)))
+                images_enabled=self.images_allowed(recipient(route)))
             if operation == 'extract':
-                await self.extract_batches(service, course_version)
+                await self.extract_batches(service, course_version, route)
                 self.view()
                 return
             batches = 0
             while job is not None:
-                result = (await service.update_notes(job) if operation == 'notes' else
-                          await run_agent(service, job, answer=operation == 'question'))
+                if operation == 'chat':
+                    scope = evidence_scope(job, service.images_enabled, route)
+                    activity = []
+
+                    def report_activity(action):
+                        activity.append(action)
+                        self.notify({'type': 'chat_activity', 'action': action,
+                            'session_id': self.manifest['session_id'], 'course_id': course_id})
+
+                    result = await run_course_agent(service, job, self.store.conversation(course_id, scope),
+                                            on_activity=report_activity)
+                    result = {**result, 'activity': activity}
+                elif operation == 'notes':
+                    result = await service.update_notes(job)
+                else:
+                    result = await run_course_agent(service, job)
                 # Let queued changes invalidate a late result before publication.
                 await asyncio.sleep(0)
-                self.authorize(operation, course_id)
+                self.authorize(operation, course_id, route=route)
                 self.sync_materials(checks)
                 if self.material_error:
                     raise ValueError('课件原件或缓存已变化，请恢复后重试；旧结果未发布。')
                 _, saved = self.library.load(self.item)
                 self.store.verify_saved(saved)
-                if operation == 'question':
+                if operation == 'chat':
+                    if job.course_version != self.course_version(route):
+                        raise ValueError('课程资料或许可已变化，旧回答未保存。')
+                    self.store.save_turn(job, course_id, scope, result)
+                elif operation == 'question':
                     self.store.validate_job(job, require_latest=True)
                     self.notify({'type': 'answer', **result, 'event_seq': job.event_seq,
                         'notes_version': job.notes_version, 'sources': {ref['id']: {
@@ -379,7 +460,7 @@ class KnowledgeWorker:
                 job = self.store.make_job(course_version, mode='organize', section=section,
                     note_ids=job.remaining_note_ids)
         except asyncio.CancelledError:
-            self.notify({'type': 'status', 'message': '任务已取消，已保存内容保留。', 'busy': False})
+            completion = {'type': 'status', 'message': '任务已取消，已保存内容保留。', 'busy': False}
         except Exception as exc:
             self.last_error = True
             try:
@@ -397,18 +478,18 @@ class KnowledgeWorker:
                     pass
                 finally:
                     await service.close()
-            self.notify({'type': 'idle', 'busy': False})
+            self.notify(completion)
 
-    async def extract_batches(self, service, version):
+    async def extract_batches(self, service, version, route=LEGACY_ROUTE):
         """Every native page gets an image request; blank pages count, validated readings resume."""
         checks = FileChecks(self.library.root)
         try:
             self.sync_materials(checks)
-            await self._extract_pages(service, version, checks)
+            await self._extract_pages(service, version, checks, route)
         finally:
             self.checked_materials = None  # No validation memo survives the owned task.
 
-    async def _extract_pages(self, service, version, checks):
+    async def _extract_pages(self, service, version, checks, route):
         native = [row for row in self.blocks if row.evidence_type == 'native']
         if not native:
             raise ValueError('请先导入课件。')
@@ -417,23 +498,24 @@ class KnowledgeWorker:
         descriptors = list(self.course['documents'])
         for descriptor in descriptors:
             pages = [row for row in native if row.document_id == descriptor['id']]
-            expected_course = fingerprint(self.course)
+            target = recipient(route)
+            expected_course = fingerprint(self.scoped_course(target))
             self.notify({'type': 'status', 'message': f'正在本机渲染 {descriptor["name"]} 的全部页面，可取消。', 'busy': True})
             manifest = await render_material(self.library, self.course_path, descriptor, len(pages))
-            self.authorize('extract', course_id)
+            self.authorize('extract', course_id, route=route)
             self.sync_materials(checks)
-            if (self.material_error or fingerprint(self.course) != expected_course
+            if (self.material_error or fingerprint(self.scoped_course(target)) != expected_course
                     or [row for row in self.blocks if row.evidence_type == 'native'] != native):
                 raise ValueError('渲染期间课程资料已变化，没有发送旧页面。')
-            version = self.course_version()
+            version = self.course_version(route)
             try:
                 cache = load_readings(self.library, self.course_path, descriptor['id'], checks)
             except (ValueError, TypeError):
                 cache = {}
             for block, image in zip(pages, manifest['images']):
-                self.authorize('extract', course_id)
+                self.authorize('extract', course_id, route=route)
                 self.sync_materials(checks)
-                if self.material_error or self.course_version() != version:
+                if self.material_error or self.course_version(route) != version:
                     raise ValueError('课程资料已变化，旧页面未上传；请重新阅读。')
                 location = checked_path(self.library.root,
                     material_cache(self.library, self.course_path, descriptor) / 'pages' / image['path'])
@@ -444,13 +526,13 @@ class KnowledgeWorker:
                     reused = False
                     result = await service.read_page(block, {'image_path': str(location), 'image_hash': image['sha256']})
                 await asyncio.sleep(0)
-                self.authorize('extract', course_id)
+                self.authorize('extract', course_id, route=route)
                 self.sync_materials(checks)
-                if self.material_error or self.course_version() != version:
+                if self.material_error or self.course_version(route) != version:
                     raise ValueError('课程资料已变化，旧阅读结果未保存。')
                 checks.get(location, image['sha256'], lambda entry: len(image_bytes(entry, image['sha256'])))
                 if not reused:
-                    save_reading(self.library, self.course_path, block, image['sha256'], result)
+                    save_reading(self.library, self.course_path, block, image['sha256'], result, route)
                 old = {row['canonical'].casefold() for row in self.course['terms']}
                 changed_terms = False
                 for term in result['terms']:
@@ -466,7 +548,7 @@ class KnowledgeWorker:
                 if changed_terms:
                     write_json(self.library.root, self.course_path, self.course)
                 self.sync_materials(checks)
-                version = self.course_version()
+                version = self.course_version(route)
                 completed += 1
                 if not reused:
                     self.view()
@@ -478,10 +560,60 @@ class KnowledgeWorker:
             + (f'术语候选已达上限，另有 {omitted} 条未加入；页面阅读保留。' if omitted else ''), 'busy': False})
 
     def error(self, exc):
-        # Provider/schema errors can contain user text; do not echo them through UI or logs.
-        message = str(exc)
-        if type(exc).__module__ != 'builtins' or not any('\u3400' <= char <= '\u9fff' for char in message) or len(message) > 250:
-            message = '课程处理失败，请检查可选依赖、网络与密钥，或减少输入后手动重试；已保存内容保留。'
+        sdk = sys.modules.get('openai')
+        response_error = getattr(sys.modules.get('openai.types.responses.response_error'), 'ResponseError', ())
+        provider_error = None
+        cause = exc
+        seen = set()
+        while cause is not None and id(cause) not in seen:
+            seen.add(id(cause))
+            if isinstance(cause, getattr(sdk, 'APIError', ())):
+                provider_error = cause
+            elif isinstance(cause, ValueError) and cause.args and isinstance(cause.args[0], response_error):
+                # A failed Responses object can arrive inside a successful HTTP envelope.
+                provider_error = cause.args[0]
+                break
+            cause = cause.__cause__ or (None if cause.__suppress_context__ else cause.__context__)
+        status = getattr(provider_error, 'status_code', None)
+        code = getattr(provider_error, 'code', None)
+        message = '课程任务未完成。请从主窗口的“更多操作”打开诊断日志文件夹，查看本次课程错误。'
+        if isinstance(provider_error, getattr(sdk, 'APITimeoutError', ())) or status in (408, 504):
+            message = '模型服务响应超时，请检查网络后重新发送。'
+        elif isinstance(provider_error, getattr(sdk, 'APIConnectionError', ())):
+            message = '无法连接模型服务，请检查所选 API 的地址、网络和代理设置。'
+        elif status == 401:
+            message = 'API 身份验证失败，请在连接设置中核对所选连接的地址和密钥。'
+        elif status == 403:
+            message = '模型服务拒绝访问，请检查当前账号和密钥的模型使用权限。'
+        elif status == 404 or code == 'model_not_found':
+            message = '找不到所选模型或接口。请核对连接地址，在连接设置中刷新模型列表。'
+        elif code == 'insufficient_quota':
+            message = '当前 API 账户的额度不足，请检查服务商的余额和用量上限。'
+        elif status == 429 or code == 'rate_limit_exceeded':
+            message = '模型服务已限流，请稍后重新发送。'
+        elif code == 'server_error' or (isinstance(status, int) and status >= 500):
+            message = '模型服务暂时无法处理请求，请稍后重新发送。'
+        elif status == 400 and getattr(provider_error, 'param', None) == 'reasoning_effort':
+            message = '所选模型拒绝了推理强度参数 reasoning_effort，请在连接设置中重新选择课程模型。'
+        elif provider_error is not None:
+            message = '模型服务拒绝了本次请求，请核对接口及所选模型是否支持课程工具调用和 JSON 输出。'
+        elif isinstance(exc, ImportError):
+            message = '课程组件或其依赖未能加载，请在设置中检查课程助手的安装状态。'
+        elif type(exc).__module__ == 'builtins' and len(exc.args) == 1 and isinstance(exc.args[0], str):
+            # Compatible servers may also return HTTP 200 with an arbitrary error string,
+            # which the SDK raises as a plain ValueError. Only display our own local messages.
+            origin = exc.__traceback__
+            while origin and origin.tb_next:
+                origin = origin.tb_next
+            detail = exc.args[0]
+            if (origin and (origin.tb_frame.f_globals.get('__package__') or '').split('.')[0] == 'linguaflow'
+                    and len(detail) <= 250 and any('\u3400' <= char <= '\u9fff' for char in detail)):
+                message = detail
+        if isinstance(status, int):
+            message = f'HTTP {status} · {message}'
+        # Only known codes are safe. Some compatible endpoints echo request content in arbitrary fields.
+        diagnostic_log.exception('course_error', exc, http_status=status,
+            provider_code=code if code in ('model_not_found', 'insufficient_quota', 'rate_limit_exceeded', 'server_error') else None)
         self.notify({'type': 'error', 'message': message, 'busy': False})
 
     def tick(self):
@@ -492,7 +624,7 @@ class KnowledgeWorker:
         if (self.store and self.automatic and not self.last_error and (self.task is None or self.task.done())
                 and now - self.last_started >= 30):
             try:
-                if self.store.make_job() is not None:
+                if self.notes_allowed(recipient(self.connections.current())) and self.store.make_job() is not None:
                     self.start_task('notes')
             except Exception as exc:
                 self.last_error = True
@@ -531,4 +663,5 @@ async def serve():
 
 
 if __name__ == '__main__':
+    diagnostic_log.start_logging('knowledge')
     asyncio.run(serve())

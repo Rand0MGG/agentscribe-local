@@ -44,17 +44,17 @@ class DesktopKnowledge:
         return 'data:image/png;base64,' + base64.b64encode(image).decode('ascii')
 
     def knowledge_command(self, operation, values=None):
-        allowed = {'view', 'permission', 'import', 'associate', 'credential', 'terms', 'preview', 'extract',
-                   'notes', 'organize', 'question', 'edit', 'export', 'cancel'}
+        allowed = {'view', 'permission', 'import', 'associate', 'terms', 'preview', 'extract',
+                   'notes', 'organize', 'question', 'chat', 'edit', 'export', 'cancel'}
         if operation not in allowed or not isinstance(values or {}, dict):
             raise ValueError('不支持的课程操作。')
         if not self.values['beta_features'] or not self.knowledge or not self.knowledge.connected:
             raise ValueError('课程后台未连接，请重新打开课程资料。')
         if not self.item or self.knowledge.identifier != self.item['id']:
             raise ValueError('当前录音已变化，请重新打开课程资料。')
-        if self.session and operation in ('import', 'associate', 'terms', 'preview', 'extract', 'organize', 'question'):
+        if self.session and operation in ('import', 'associate', 'terms', 'preview', 'extract', 'organize', 'question', 'chat'):
             raise ValueError('请先停止录音再修改课程资料。')
-        if operation in ('notes', 'organize', 'question') and (self.dirty or self.saver.busy or self.save_error):
+        if operation in ('notes', 'organize', 'question', 'chat') and (self.dirty or self.saver.busy or self.save_error):
             raise ValueError('请等待字幕保存完成，再处理笔记。')
         if (values or {}).keys() & {'operation', 'root', 'identifier', 'epoch'}:
             raise ValueError('课程操作不能更改后台归属。')

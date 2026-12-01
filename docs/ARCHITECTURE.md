@@ -215,7 +215,8 @@ Qwen 预览与分句共享最近一份修订快照的只读字符时间表。每
 - 当前 ASR 与 SaT 共用并行加载和取消管理，SaT 在 CPU 运行，ORT 优化缓存按运行库、架构和权重隔离。模型准备与开录只读缓存的具体路径见 `inference_startup.py`、`semantic_model.py`、`semantic_cache.py`；这些是当前方案，调整需比较真实链路质量、延迟和资源。
 - 当前 llama.cpp 适配对 GPU 选择校验全部层已卸载到所选设备，CPU 选择显式关闭 GPU 层，并关闭历史请求主机缓存以控制保留量。具体实现见 `llama_translation.py`；不把这些设置本身当作性能改善证据。
 - 原文确认及初译阈值由 `asr_stability.py` / `wlk_captions.py` 维护，上下文默认值与预算由 `translation_config.py` / 模型适配维护，合并批量上限由 `translation_queue.py` 维护。规范要求有效、完整和可追溯，不把当前数值或实现方案当作永久产品约束。
-- 课程原页渲染由独立 LibreOffice Kit 处理 Office/PDF，隔离的本地 Electron 辅助进程处理网页、文本和图片；受限工具循环使用 Deep Agents。它们是现行依赖方案，许可、静态覆盖和来源约束仍由课程 spec 定义。代码包继续使用 `linguaflow` 内部名，并保留旧启动入口、偏好和录音兼容。
+- 课程原页渲染由独立 LibreOffice Kit 处理 Office/PDF，隔离的本地 Electron 辅助进程处理网页、文本和图片。单次问答、多轮对话和课后整理由随包 Electron 运行 DSH 的 Agent 循环，通过标准输入输出向 Python 课程后台请求模型和只读工具。Python 持有课程权限、资料、凭据和对话记录。问答返回带引用的答案；仅连续对话使用并保存历史。课后整理按批生成笔记补丁，经存储层校验后提交。增量笔记和逐页阅读直接调用课程模型服务。
+- `api_connections.py` 负责各连接的模型目录、选择和系统凭据。桌面进程在后台线程处理连接管理，SQLite 保存公开元数据和选择版本。课程 worker 提交任务时按连接解析凭据，以同一选择版本检查后续模型轮次及结果发布。用户输入的密钥交给 Python 存入系统凭据，连接列表及 DSH 对话协议均不返回密钥。
 
 ## 数据与适配边界
 

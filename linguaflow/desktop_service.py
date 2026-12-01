@@ -10,12 +10,15 @@ import math
 import os
 import sys
 import tempfile
+from collections import deque
 from dataclasses import asdict, replace
+from functools import partial
 from pathlib import Path
 from threading import Thread
 from uuid import uuid4
 
 from . import diagnostic_log as diag
+from .api_connections import APIConnections
 from .application_lifecycle import Activity, ShutdownWorkflow
 from .core import LANGUAGES, Settings, translation_status
 from .desktop_knowledge import DesktopKnowledge
@@ -66,12 +69,14 @@ class _Task(Worker):
         self.action = action
         self.value = None
         self.error = ''
+        self.error_kind = ''
 
     def run(self):
         try:
             self.value = self.action()
         except Exception as exc:
             self.error = str(exc)
+            self.error_kind = type(exc).__name__
 
 
 def caption_value(caption):
@@ -192,6 +197,8 @@ class DesktopService(DesktopModels, DesktopLibrary, DesktopKnowledge, Owner):
         self.model_refresh.timeout.connect(self._refresh_models)
         self.tasks = {}
         self.task_callbacks = {}
+        self.api_connections = APIConnections()
+        self.api_queue = deque()
         self.runtime = None
         self.runtime_action = None
         self.reader = LibraryReader(self)
@@ -243,7 +250,7 @@ class DesktopService(DesktopModels, DesktopLibrary, DesktopKnowledge, Owner):
         self.clock.timeout.connect(self._clock)
         self.clock.start()
         Timer.singleShot(0, self._warm_runtime)
-        self.routes = {name: getattr(self, spec["handler"])
+        self.routes = {name: getattr(getattr(self, spec['owner']) if 'owner' in spec else self, spec['handler'])
                        for name, spec in CONTRACT.items() if "handler" in spec}
 
     @staticmethod
@@ -278,6 +285,13 @@ class DesktopService(DesktopModels, DesktopLibrary, DesktopKnowledge, Owner):
             if operation in ('library.refresh', 'recording.open'):
                 self._read_library(identifier, refresh=operation == 'library.refresh', **params)
                 return  # Reply only after the owned reader has completed.
+            if CONTRACT[operation].get('owner') == 'api_connections':
+                # Keychain prompts and remote model discovery must leave recording IPC responsive.
+                if len(self.api_queue) >= 8:
+                    raise ValueError('API 连接仍在处理，请稍后重试。')
+                self.api_queue.append((identifier, operation, params))
+                self._next_api_request()
+                return
             result = self.routes[operation](**params)
             self.output.emit({'id': identifier, 'result': result})
         except Exception as exc:
@@ -704,24 +718,45 @@ class DesktopService(DesktopModels, DesktopLibrary, DesktopKnowledge, Owner):
             raise OSError('录音库宽度未能保存，请检查设置目录权限。')
         return width
 
-    def _start_task(self, name, action, completed=None):
+    def _next_api_request(self):
+        if 'api' in self.tasks or not self.api_queue:
+            return
+        identifier, operation, params = self.api_queue.popleft()
+
+        def reply(task):
+            if task.error_kind:
+                self.output.emit({'id': identifier, 'error': {'message': task.error, 'kind': task.error_kind}})
+            else:
+                if operation != 'api.list':
+                    self.emit('api-connections', task.value)
+                    if self.knowledge and self.knowledge.connected:
+                        self.knowledge.send('view')
+                self.output.emit({'id': identifier, 'result': task.value})
+            self._next_api_request()
+
+        self._start_task('api', partial(self.routes[operation], **params), reply=reply)
+
+    def _start_task(self, name, action, completed=None, *, reply=None):
         if name in self.tasks:
             raise ValueError('相同任务正在处理，请稍候。')
         task = _Task(action, self)
         self.tasks[name] = task
         if completed:
             self.task_callbacks[name] = completed
-        task.finished.connect(lambda: Timer.singleShot(0, lambda: self._task_finished(name, task)))
+        task.finished.connect(lambda: Timer.singleShot(0, lambda: self._task_finished(name, task, reply)))
         task.start()
-        self.emit(name, {'busy': True})
+        if reply is None:
+            self.emit(name, {'busy': True})
         return task
 
-    def _task_finished(self, name, task):
+    def _task_finished(self, name, task, reply=None):
         if task.isRunning():
-            Timer.singleShot(20, lambda: self._task_finished(name, task))
+            Timer.singleShot(20, lambda: self._task_finished(name, task, reply))
             return
         self.tasks.pop(name, None)
-        if name == 'startup-updates':
+        if reply is not None:
+            reply(task)
+        elif name == 'startup-updates':
             if not self.closing and not task.error and isinstance(task.value, dict) and task.value.get('kind') in ('source', 'package'):
                 self.emit('updates', {'busy': False, 'result': task.value})
         elif task.error:

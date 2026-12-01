@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react';
+import { APIConnectionsSettings } from './APIConnections';
 import { usePageTransition } from './motion';
 import { Button, Choice, ConfirmDialog, Modal, NumberField, SettingsRow, Toggle } from './components';
 import { bridge, request, type ModelEntry, type Bootstrap, type Settings, type State, type Method, type RequestArgs, type RequestResults } from './types';
 
-const categories = ['常规', '聆听', '模型管理', '字幕与延迟', '运行环境', '使用指南'];
+const categories = ['常规', '聆听', '模型管理', 'API 连接', '字幕与延迟', '运行环境', '使用指南'];
 const backendNames: Record<string, string> = { 'wlk-whisper': 'WhisperLiveKit · Whisper / AlignAtt', 'qwen3-streaming': 'WhisperLiveKit · Qwen3-ASR 流式', 'qwen3-mlx': 'Qwen3-ASR · MLX（试验）' };
 function deviceLabel(data: Bootstrap, device: string) {
   return data.options.asr_device_labels[device] ?? (device === 'metal' ? 'Apple GPU · Metal' : device);
@@ -35,6 +36,8 @@ export function SettingsPage({ data, values, state, updatesBusy, update, audioBu
   const languages = data.options.languages.map(row => ({ value: row[0], label: row[0] }));
   const aliases: Record<string, string> = { '模型管理': '下载 缓存 删除 ASR 翻译 Qwen HY-MT2 Whisper 本地 参数 前文 后文 GPU CPU MLX NLLB', '常规': '文件 存储 目录 路径 删除 恢复 跟随 动画 减少动态效果 外观 保存位置 Beta', '聆听': '设备 输入 语言 翻译', '字幕与延迟': '字幕 草稿 刷新 停顿', '运行环境': '安装 修复 更新 版本 GitHub 准备 取消 重试 界面 前端 ', '使用指南': '首次 使用 帮助 入门 导出 SRT 开始 说明' };
   const descriptions: Record<string, string> = { '常规': '管理本地录音、保存位置和使用习惯。', '聆听': '从哪里听、听什么语言，以及你想看到的译文。', '模型管理': '查看、设置或删除已下载的识别与翻译模型。', '字幕与延迟': '调整识别请求频率与计算量；实际草稿速度取决于模型，不直接控制字幕定稿。', '运行环境': '准备本地组件、修复运行环境和检查软件更新。', '使用指南': '从第一次聆听，到整理和分享你的录音。' };
+  aliases['API 连接'] = '课程助手 模型 云端 服务商 密钥 OpenAI DeepSeek 兼容接口 账号';
+  descriptions['API 连接'] = '管理云端服务和密钥，选择课程助手使用的模型。';
   const visibleCategories = categories.filter(value => query.trim().toLowerCase().split(/\s+/).every(term => (value + ' ' + aliases[value]).toLowerCase().includes(term)));
   const firstMatch = visibleCategories[0], categoryVisible = visibleCategories.includes(category);
   useEffect(() => { if (firstMatch && !categoryVisible) setCategory(firstMatch); }, [firstMatch, categoryVisible]);
@@ -74,10 +77,11 @@ export function SettingsPage({ data, values, state, updatesBusy, update, audioBu
   return <div className="settings-page"><aside className="settings-nav"><Button variant="quiet" onClick={onClose}>←  返回录音</Button>
     <input aria-label="搜索设置" placeholder="搜索设置…" value={query} onChange={e => setQuery(e.target.value)} />
     <p className="settings-eyebrow">工作空间</p><nav>{visibleCategories.map(value => <Button key={value} variant="quiet" className={category === value ? 'selected' : ''} onClick={() => setCategory(value)}>{value}</Button>)}</nav>
-    <p className="settings-footnote">更改将用于下一次录音</p>
+    {category !== 'API 连接' && <p className="settings-footnote">更改将用于下一次录音</p>}
   </aside><section className="settings-content"><header><h1>{visibleCategories.length ? category : '搜索设置'}</h1><p>{visibleCategories.length ? descriptions[category] : ''}</p></header>
     {!visibleCategories.length && <div className="settings-empty"><h2>没有找到这个设置</h2><p>试试「字幕」「GPU」「保存位置」或「翻译」。</p><Button onClick={() => setQuery('')}>清除搜索</Button></div>}
     <div key={category} className="settings-scroll" hidden={!visibleCategories.length}><div className={`settings-page-body ${category === '模型管理' ? 'models-page' : ''}`} ref={pageTransition}>
+    {category === 'API 连接' && <APIConnectionsSettings />}
     {category === '常规' && <><h3>文件与存储</h3><div className="settings-group">
       <SettingsRow title="录音保存位置" hint={data.root}><Button onClick={() => perform('path.reveal')}>打开</Button><Button disabled={state.migrating} onClick={() => perform('library.migrate')}>更改…</Button>{state.migrating && <Button onClick={() => perform('library.cancel_migration')}>取消迁移</Button>}</SettingsRow>
       <SettingsRow title="最近删除" hint="删除的文件先保留在录音目录的「垃圾桶」文件夹，可随时恢复。"><Button onClick={onDeleted}>查看最近删除</Button></SettingsRow>

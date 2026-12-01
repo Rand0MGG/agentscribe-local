@@ -1,0 +1,177 @@
+// Exercise a real Electron window, Python worker, embedded DSH loop and SQLite.
+// Only the remote model and its credential lookup are replaced during this probe.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const {execFileSync} = require('node:child_process');
+const { _electron: electron } = require('playwright');
+const closeWorkspace = require('./close-workspace.cjs');
+
+const root = path.resolve(__dirname, '../..');
+const python = process.env.AGENTSCRIBE_DESKTOP_PYTHON || path.join(root, '.venv',
+  process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
+const evidence = path.join(root, 'output/playwright/course-chat');
+fs.mkdirSync(evidence, {recursive: true});
+const fixture = fs.mkdtempSync(path.join(evidence, 'probe-'));
+execFileSync(python, ['-c', String.raw`
+import json, sys
+from dataclasses import asdict
+from pathlib import Path
+from pypdf import PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+from linguaflow.core import Caption, Settings
+from linguaflow.knowledge.materials import import_material
+from linguaflow.library import Library
+from scripts.test_no_audio import GUARD
+fixture, stub = map(Path,sys.argv[1:])
+hook = 'import runpy\nif "linguaflow.knowledge.worker" in sys.orig_argv:\n    runpy.run_path(' + repr(str(stub)) + ')\n'
+(fixture/'sitecustomize.py').write_text(GUARD + hook, encoding='utf-8')
+(fixture/'keyring.py').write_text('raise ImportError("System credentials are disabled in this probe")', encoding='utf-8')
+library = Library(fixture/'library')
+folder = library.folder('测试课程')
+slides = fixture / '光谱讲义.pdf'
+writer = PdfWriter()
+page = writer.add_blank_page(width=400, height=300)
+font = DictionaryObject({NameObject('/Type'): NameObject('/Font'), NameObject('/Subtype'): NameObject('/Type1'),
+                         NameObject('/BaseFont'): NameObject('/Helvetica')})
+page[NameObject('/Resources')] = DictionaryObject({NameObject('/Font'): DictionaryObject({NameObject('/F1'): font})})
+stream = DecodedStreamObject()
+stream.set_data(b'BT /F1 12 Tf 20 230 Td (Light bends in a prism.) Tj ET')
+page[NameObject('/Contents')] = stream
+writer.write(slides)
+import_material(library, folder['id'], slides)
+for name in ('课程录音 A','课程录音 B'):
+    item = library.create(folder['id'], asdict(Settings('preview')), name)
+    library.save(item, [Caption(1, 3, 8, 'A spectrum has seven bands.', 'en', '', final=True)], 'complete')
+`, fixture, path.join(__dirname, 'course-chat-fixture.py')], {cwd: root, encoding: 'utf8'});
+
+let app;
+async function launch() {
+  app = await electron.launch({executablePath: require('electron'), args: [path.join(root, 'desktop'), '--no-audio'],
+    env: {...process.env, AGENTSCRIBE_DESKTOP_PYTHON: python, AGENTSCRIBE_DESKTOP_LIBRARY: path.join(fixture, 'library'),
+      AGENTSCRIBE_DESKTOP_PROFILE: path.join(fixture, 'profile'), AGENTSCRIBE_LOG_DIR: path.join(fixture, 'logs'),
+      AGENTSCRIBE_DESKTOP_PREFERENCES: path.join(fixture, 'prefs.ini'), AGENTSCRIBE_AUDIO_GUARD_LOG: path.join(fixture, 'blocked.log'),
+      PYTHONUTF8: '1', PYTHONPATH: [fixture, root].join(path.delimiter)}});
+  return app.firstWindow();
+}
+async function run() {
+  const errors = [];
+  let main = await launch();
+  main.on('pageerror', error => errors.push(error.message));
+  await main.getByRole('button', {name: '课程录音 A', exact: true}).click();
+  await main.evaluate(() => window.agentScribe.request('settings.set', {values: {beta_features: true}}));
+  const openChat = async () => {
+    const opened = app.waitForEvent('window');
+    await main.getByRole('button', {name: '课程助手 · Beta', exact: true}).click();
+    const course = await opened;
+    course.setDefaultTimeout(30000);
+    course.on('pageerror', error => errors.push(error.message));
+    await course.getByRole('tab', {name: '对话', exact: true, selected: true}).waitFor();
+    await course.getByRole('log').waitFor({state:'attached'});
+    return course;
+  };
+  let chat = await openChat();
+  const expectedOffset = await app.evaluate(({ BrowserWindow, screen }) => {
+    const target = BrowserWindow.getAllWindows().find(item => item.webContents.getURL().endsWith('#knowledge'));
+    const bounds = target.getContentBounds(), display = screen.getDisplayMatching(bounds);
+    return { x: display.bounds.x - bounds.x, y: display.bounds.y - bounds.y };
+  });
+  await chat.waitForFunction(async offset => {
+    const material = await window.agentScribe.request('material.get');
+    const shell = document.querySelector('.course-shell');
+    return shell && material?.x === offset.x && material.y === offset.y
+      && getComputedStyle(shell).backgroundImage.includes(material.image);
+  }, expectedOffset);
+  if (process.platform === 'win32') {
+    const titlebar = await chat.evaluate(() => ({
+      visible: navigator.windowControlsOverlay.visible,
+      height: navigator.windowControlsOverlay.getTitlebarAreaRect().height,
+      contentTop: document.querySelector('.course-main').getBoundingClientRect().top,
+    }));
+    assert(titlebar.visible && titlebar.height > 0 && titlebar.contentTop >= titlebar.height,
+      'Course navigation and controls must clear the native caption buttons');
+  }
+  await chat.getByRole('tab', {name: '课件', exact: true}).click();
+  await chat.getByRole('status').filter({hasText: /视觉读取 0\/1 页/}).waitFor();
+  assert.equal(await chat.getByRole('checkbox', {name: '允许云端读取课件图像'}).isChecked(), false);
+  await chat.getByRole('tab', {name: '对话', exact: true}).click();
+  await chat.getByRole('button', {name: '模型与发送权限'}).click();
+  await chat.getByRole('checkbox', {name: '允许云端处理已保存文字'}).click();
+  await chat.getByRole('checkbox', {name: '允许云端处理已保存文字', checked: true}).waitFor();
+  await chat.getByRole('dialog', {name: '模型与发送权限'}).getByRole('button', {name: '关闭', exact: true}).click();
+  const send = async (question, answer) => {
+    const input = chat.getByRole('textbox', {name: '课程问题'});
+    await input.fill(question);
+    await chat.waitForFunction(() => !document.querySelector('.chat-composer button[type=submit]').disabled);
+    await input.press('Shift+Enter');
+    assert.equal(await input.inputValue(), question + '\n');
+    await input.press('Backspace');
+    await input.press('Enter');
+    await chat.getByRole('log').getByText(answer, {exact: true}).waitFor();
+    assert.equal(await input.inputValue(), '');
+  };
+  const composer = chat.getByRole('textbox', {name:'课程问题'});
+  await chat.getByRole('button', {name:'梳理课堂重点'}).click();
+  assert.match(await composer.inputValue(), /课堂原文/);
+  assert.equal(await chat.getByRole('log').locator('article').count(), 0);
+  await composer.fill('输入法选字');
+  await composer.dispatchEvent('compositionstart');
+  await composer.press('Enter');
+  assert.equal(await chat.getByRole('log').locator('article').count(), 0);
+  await composer.dispatchEvent('compositionend');
+  await composer.fill('等待我取消本轮');
+  await composer.press('Enter');
+  await chat.getByRole('status').filter({hasText:'正在请求模型'}).waitFor();
+  await composer.fill('下一条草稿');
+  await chat.getByRole('button',{name:'停止回答'}).click();
+  await chat.getByRole('button',{name:'重新发送'}).waitFor();
+  assert.equal(await composer.inputValue(), '下一条草稿');
+  await send('请说明这节课的波段。', '首轮提到七个波段。');
+  const first = chat.getByRole('log').locator('article').first();
+  assert.equal(await first.getByRole('button', {name: /课堂原文/}).isVisible(), false);
+  await first.getByText('查看过程', {exact:true}).click();
+  await first.getByText('阅读课堂原文', {exact:true}).waitFor();
+  await first.getByText('查看过程', {exact:true}).click();
+  await first.locator('.chat-sources summary').click();
+  await first.getByRole('button', {name: /课堂原文/}).click();
+  await send('接着解释刚才的答案。', '上一轮的七个波段来自这句课堂原文。');
+  await chat.getByRole('navigation', {name:'本次提问'}).getByRole('button', {name:'请说明这节课的波段。'}).click();
+  assert(await first.evaluate(element => document.activeElement === element));
+  await chat.screenshot({path: path.join(fixture, 'two-turns.png')});
+  await send('给个类比。', '可以类比为一束光穿过棱镜。');
+  await chat.getByRole('log').getByText('此回答未提供可核对的课程引用。', {exact: true}).waitFor();
+  await send('请引用讲义中棱镜的说明。', '讲义写道，光经过棱镜时会弯折。');
+  await chat.getByRole('log').locator('article').last().locator('.chat-sources summary').click();
+  await chat.getByRole('log').getByRole('button', {name: /第 1 页/}).click();
+  await chat.getByText('Light bends in a prism.', {exact: true}).waitFor();
+  assert.equal(await chat.getByRole('checkbox', {name: '允许云端读取课件图像'}).isChecked(), false);
+  await chat.getByRole('tab', {name: '课堂笔记', exact: true}).click();
+  await chat.getByRole('textbox', {name: '课程问题'}).fill('在笔记页查一下课堂讲了几个波段。');
+  await chat.getByRole('button', {name: '提问', exact: true}).click();
+  await chat.locator('article.note').getByText('首轮提到七个波段。', {exact: true}).waitFor();
+  await chat.locator('article.note').getByRole('button', {name: /课堂原文/}).waitFor();
+  await chat.keyboard.press('Escape');
+  await closeWorkspace(app, main); app = null;
+  main = await launch();
+  main.on('pageerror', error => errors.push(error.message));
+  await main.getByRole('button', {name: '课程录音 A', exact: true}).click();
+  chat = await openChat();
+  assert.equal(await chat.getByRole('log').locator('article').count(), 4);
+  await main.getByRole('button', {name: '课程录音 B', exact: true}).click();
+  await chat.getByRole('tab', {name: '对话', exact: true}).click();
+  await chat.getByRole('log').getByText('这节课，想问什么？').waitFor();
+  assert.equal(await chat.getByRole('log').locator('article').count(), 0);
+  await chat.keyboard.press('Escape');
+  await closeWorkspace(app, main); app = null;
+  assert.deepEqual(errors, []);
+  assert(!fs.existsSync(path.join(fixture, 'blocked.log')));
+  console.log('Embedded DSH: Electron chat, contextual follow-up, cited and uncited answers, recovery and recording isolation passed.');
+}
+run().catch(async error => {
+  console.error(error);
+  for (const window of app?.windows() || []) {
+    console.error(await window.locator('.knowledge-status').allTextContents().catch(() => []));
+  }
+  process.exitCode = 1;
+})
+  .finally(async () => { if (app) await app.close(); });

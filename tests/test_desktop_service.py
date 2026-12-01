@@ -49,6 +49,46 @@ def drain(service):
         time.sleep(.005)
 
 
+@pytest.mark.p1
+def test_api_requests_keep_desktop_responsive_and_publish_in_order(desktop, monkeypatch):
+    started, release = Event(), Event()
+    frames, worker_commands = [], []
+    desktop.output.connect(frames.append)
+
+    def refresh(id):
+        started.set()
+        assert release.wait(5)
+        return {'connections': [], 'selected': None}
+
+    def save(**params):
+        raise ValueError('凭据未保存')
+
+    from types import SimpleNamespace
+    desktop.knowledge = SimpleNamespace(connected=True, send=worker_commands.append)
+    monkeypatch.setitem(desktop.routes, 'api.refresh', refresh)
+    monkeypatch.setitem(desktop.routes, 'api.save', save)
+    def request(identifier, method, **params):
+        desktop.dispatch({'version': 1, 'id': identifier, 'method': method, 'params': params})
+
+    request(1, 'api.refresh', id='test')
+    try:
+        assert started.wait(3)
+        request(2, 'api.save', name='test', provider='openai', api_key='fixture-private-value')
+        request(3, 'captions.page')
+        assert [row['id'] for row in frames if 'id' in row] == [3]
+        assert desktop.activity_snapshot().checks
+    finally:
+        release.set()
+        drain(desktop)
+        desktop.knowledge = None
+    assert [row['id'] for row in frames if 'id' in row] == [3, 1, 2]
+    assert next(row['error'] for row in frames if row.get('id') == 2)['message'] == '凭据未保存'
+    assert [row['data'] for row in frames if row.get('event') == 'api-connections'] == [
+        {'connections': [], 'selected': None}]
+    assert worker_commands == ['view']
+    assert 'fixture-private-value' not in json.dumps(frames)
+
+
 @pytest.mark.p2
 @pytest.mark.parametrize('asynchronous', [False, True])
 def test_caption_languages_belong_to_recording_not_current_preferences(desktop, asynchronous):

@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from linguaflow.api_connections import APIConnections
 from linguaflow.desktop_protocol import CONTRACT, validate_params
 from linguaflow.desktop_service import DesktopService
 
@@ -15,7 +16,8 @@ def test_contract_matches_backend_signatures():
     for name, spec in CONTRACT.items():
         if 'handler' not in spec:
             continue
-        args = {key: value for key, value in inspect.signature(getattr(DesktopService, spec['handler'])).parameters.items() if key != 'self'}
+        owner = {'api_connections': APIConnections, None: DesktopService}[spec.get('owner')]
+        args = {key: value for key, value in inspect.signature(getattr(owner, spec['handler'])).parameters.items() if key != 'self'}
         fields = spec.get('backendParams', spec['params'])
         assert args.keys() == fields.keys(), name
         for key, parameter in args.items():
@@ -29,6 +31,8 @@ def test_contract_matches_backend_signatures():
     ('playback.seek', {'milliseconds': float('nan')}),
     ('settings.set', {'values': []}), ('captions.page', {'start': True}),
     ('recording.export', {'path': None}),
+    ('api.list', {'secrets': True}), ('api.save', {'name': 'test', 'provider': 'openai', 'api_key': {}}),
+    ('api.select', {'model': 'shared-name'}), ('api.refresh', {'id': 'x', 'base_url': 'https://other'}),
 ])
 def test_backend_contract_rejects_invalid_requests(method, params):
     with pytest.raises(ValueError):

@@ -4,6 +4,28 @@ import os
 import pytest
 
 
+@pytest.fixture(scope='session', autouse=True)
+def isolated_desktop_profile(tmp_path_factory):
+    # The desktop service and its separate course workers must use a test model selection.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv('AGENTSCRIBE_DESKTOP_PROFILE', str(tmp_path_factory.mktemp('desktop-profile')))
+        yield
+
+
+@pytest.fixture
+def dsh_runtime():
+    from linguaflow.frontend_switch import command_for
+    from linguaflow.knowledge.dsh_chat import host_script
+
+    if not host_script().is_file():
+        pytest.skip('build desktop DSH bundle before the Electron integration test')
+    pytest.importorskip('langchain_core')
+    try:
+        command_for('electron')
+    except ValueError:
+        pytest.skip('desktop Electron is unavailable')
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(items):
     """Validate before -m filtering: missing priorities must not disappear."""

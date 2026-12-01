@@ -37,10 +37,10 @@ def install():
     recording_export.write_export = write
     # Isolate cloud execution only. KnowledgeClient, worker IPC, permissions, jobs,
     # recording identity, persistence and stale-result rejection remain real.
-    from linguaflow.knowledge import api, harness
+    from linguaflow.knowledge import api, dsh_chat
     class NoProviderSDK:
         def find_spec(self, fullname, path=None, target=None):
-            if fullname.split('.')[0] in {'langchain_core', 'langchain_deepseek', 'deepagents', 'keyring'}:
+            if fullname.split('.')[0] in {'langchain_core', 'langchain_deepseek', 'langchain_openai', 'keyring'}:
                 raise RuntimeError('Offline desktop probe must not import provider SDKs: ' + fullname)
 
     sys.meta_path.insert(0, NoProviderSDK())
@@ -51,15 +51,15 @@ def install():
         self.budget = api.RequestBudget(notify)
         self.before_request = before_request
 
-    async def answer(service, job, **kwargs):
+    async def answer(service, job, turns=(), **kwargs):
         if service.before_request:
             service.before_request()
         service.budget.reserve('fixture', [job.question])
         service.budget.finish('fixture', {'total_tokens': 12})
         return {'answer': '本地测试回答：' + job.question, 'refs': []}
 
-    api.DeepSeekService.__init__ = initialize
-    harness.run_agent = answer
+    api.CourseModelService.__init__ = initialize
+    dsh_chat.run_course_agent = answer
 
 
 def main():

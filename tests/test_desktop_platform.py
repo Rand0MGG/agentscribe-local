@@ -9,6 +9,32 @@ from linguaflow.desktop_platform import material, png_rgba
 from tests.image_support import png_pixels
 
 
+@pytest.mark.p1
+@pytest.mark.parametrize('appearance', ['dark', 'light'])
+def test_startup_hints_supply_wallpaper_and_saved_theme_before_rendering(tmp_path, monkeypatch, capsys, appearance):
+    import json
+
+    from linguaflow import desktop_platform as platform
+    from linguaflow.settings_store import SettingsStore
+    from linguaflow.ui_theme import GLASS_BLUR_RADIUS, GLASS_WALLPAPER_OPACITY, theme_colors
+
+    prefs = tmp_path / 'preferences.ini'
+    assert SettingsStore(str(prefs), SettingsStore.Format.IniFormat).commit_values({'appearance': appearance})
+    monkeypatch.setenv('AGENTSCRIBE_DESKTOP_PREFERENCES', str(prefs))
+    monkeypatch.setattr(sys, 'argv', ['desktop_platform', '--position', '140', '75'])
+    def wallpaper(position):
+        assert list(position) == [140, 75]
+        return 'sample-wallpaper.jpg'
+
+    monkeypatch.setattr(platform, 'wallpaper_path', wallpaper)
+    monkeypatch.setattr(platform, 'material', lambda *args: pytest.fail('Startup hints waited for full rendering'))
+    assert platform.main() == 0
+    backdrop = json.loads(capsys.readouterr().out)['backdrop']
+    assert backdrop == dict(path='sample-wallpaper.jpg', appearance=appearance,
+                            base=theme_colors(appearance)['glass'], blur=GLASS_BLUR_RADIUS,
+                            tint=GLASS_WALLPAPER_OPACITY)
+
+
 @pytest.mark.p2
 def test_material_cache_theme_and_real_image_pixels(tmp_path):
     source = tmp_path / 'wallpaper.png'

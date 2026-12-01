@@ -13,6 +13,12 @@ export type State = { item: Item | null; draft: { name: string; folder: string }
   model_missing?: string[] | null; playback?: { duration: number; supports_gain: boolean; volume: number }; translating?: boolean; saving: boolean; dirty: boolean; generation: number; revision: number; count: number; preview: Preview | null;
   preparing: boolean; preparation_blocks_recording?: boolean; preparation_kind?: string | null; preparation_cancelling: boolean; preparation_recovery: string; preparation_status: string; checking_models: boolean; translation_available: boolean; progress: Record<string, unknown> | null; closing: boolean; has_audio: boolean; migrating: boolean; recovery_ready: boolean };
 export type Settings = Record<string, string | number | boolean>;
+export type APIConnection = {
+  id: string; name: string; provider: 'openai' | 'deepseek'; base_url: string; models: string[];
+};
+export type APIConnectionsView = {
+  connections: APIConnection[]; selected: { connection_id: string; model: string } | null;
+};
 export type Device = { id: string; name: string; loopback: boolean };
 export type Library = { folders: Item[]; sessions: Item[] };
 export type Page = { generation: number; revision: number; start: number; total: number; rows: Caption[] };
@@ -34,11 +40,17 @@ export type ModelEntry = { id: string; name: string; path: string; selection: st
 export type UpdateEvent = { stage?: string; text?: string; releasing?: boolean; busy?: boolean; error?: string; result?: { url?: string; message?: string; kind?: string }; [key: string]: unknown };
 // Knowledge views are extensible documents; fields read at the transport boundary
 // are explicit, while additional document content remains unknown.
+export type ConversationTurn = {
+  id: string; session_id: string; course_id: string; question: string; answer: string; activity?: string[];
+  refs: { id: string; quote: string }[]; sources: Record<string, unknown>;
+  event_seq: number; notes_version: number;
+};
 export type KnowledgeEvent = { type: string; course_folder_id?: string; course?: { id: string; terms?: Term[]; documents?: unknown[] };
   manifest?: { session_id?: string }; reading_coverage?: Record<string, { read: number; total: number }>;
-  material_error?: string; pending?: unknown[]; busy?: boolean; event_seq?: number; notes_version?: number;
+  material_error?: string; pending?: unknown[]; busy?: boolean; event_seq?: number; notes_version?: number; conversation?: ConversationTurn[];
   course_id: string; request?: string; requests?: number; uncertain?: boolean; tokens_or_reserved?: number; message?: string; [key: string]: unknown };
 export type EventData = {
+  'api-connections': APIConnectionsView;
   state: State; library: Library; 'library-root': string; settings: Settings; devices: Device[]; device: [string, boolean] | null;
   captions: Page; caption: { generation: number; revision: number; total: number; caption: Caption };
   'caption-location': CaptionLocation; 'audio-discovery': { busy: boolean; error?: string };
@@ -52,7 +64,7 @@ export type EventData = {
   knowledge: KnowledgeEvent; 'knowledge-close': unknown; closed: unknown;
 };
 export type DesktopEvent = { [K in keyof EventData]: { event: K; data: EventData[K] } }[keyof EventData];
-export type Bridge = { request: <M extends Method>(method: M, ...args: RequestArgs<M>) => Promise<RequestResults[M]>;
+export type Bridge = { platform?: string; initialAppearance?: 'light' | 'dark'; request: <M extends Method>(method: M, ...args: RequestArgs<M>) => Promise<RequestResults[M]>;
   subscribe: (listener: (event: DesktopEvent) => void) => () => void };
 declare global { interface Window { agentScribe?: Bridge } }
 

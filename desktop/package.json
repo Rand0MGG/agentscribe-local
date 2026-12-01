@@ -5,13 +5,16 @@
   "type": "module",
   "main": "electron/main.cjs",
   "scripts": {
-    "build": "node scripts/protocol-types.cjs --check && tsc --noEmit && vite build",
+    "postinstall": "npm --prefix dsh ci --ignore-scripts --no-audit --no-fund",
+    "build": "node scripts/protocol-types.cjs --check && tsc --noEmit && vite build && npm --prefix dsh run build",
     "start": "npm run build && electron .",
     "test": "node scripts/platform-helper-checks.cjs && node scripts/helper-lifetime-checks.cjs && node scripts/probe.cjs",
     "components": "npm run build && electron . --components --no-audio",
     "preview": "vite --host 127.0.0.1",
     "test:migration": "node scripts/migration-probe.cjs",
     "test:chain": "node scripts/chain-probe.cjs",
+    "test:course-chat": "node scripts/course-chat-probe.cjs",
+    "test:api-connections": "node scripts/api-connections-probe.cjs",
     "test:interaction": "node scripts/interaction-probe.cjs",
     "test:audio-adapter": "node scripts/audio-adapter-checks.cjs"
   },

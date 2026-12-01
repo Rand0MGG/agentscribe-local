@@ -102,7 +102,8 @@ async function main() {
  await rpc('settings.set',{values:{beta_features:false}});await until(async()=>!(await rpc('bootstrap')).state.preparing,'Beta cancellation');
  assert.match((await rpc('bootstrap')).state.preparation_status,/取消/);passed.push('disabling Beta cancels owned document installer');
  await rpc('settings.set',{values:{beta_features:true}});await page.getByRole('button',{name:'返回录音',exact:false}).click();
- const opening=app.waitForEvent('window');await page.getByRole('button',{name:'课程资料与笔记 · Beta',exact:true}).click();const knowledge=await opening;knowledge.setDefaultTimeout(10000);knowledge.on('pageerror',e=>errors.push(e.message));
+ const opening=app.waitForEvent('window');await page.getByRole('button',{name:'课程助手 · Beta',exact:true}).click();const knowledge=await opening;knowledge.setDefaultTimeout(10000);knowledge.on('pageerror',e=>errors.push(e.message));
+ await knowledge.getByRole('tab', {name:'课件', exact:true}).click();
  await knowledge.getByText(/本机已保存.*视觉读取/).waitFor();await knowledge.evaluate(()=>{window.knowledgeView=null;window.agentScribe.subscribe(e=>{if(e.event==='knowledge'&&e.data.type==='view')window.knowledgeView=e.data;});});await knowledge.getByRole('tab',{name:'识别术语',exact:true}).click();await knowledge.getByRole('button',{name:'添加术语',exact:true}).click();
  await knowledge.getByRole('textbox',{name:'名称',exact:true}).fill('Machine Learning');await knowledge.getByRole('dialog').getByRole('button',{name:'保存',exact:true}).click();
  await knowledge.getByRole('textbox',{name:'别名 1',exact:true}).pressSequentially('ML; DL');assert.equal(await knowledge.getByRole('textbox',{name:'别名 1',exact:true}).inputValue(),'ML; DL');

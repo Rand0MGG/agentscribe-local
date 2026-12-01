@@ -7,7 +7,7 @@ function params(fields) {
   return entries.length ? '{ ' + entries.map(([key, field]) => `${key}${field.optional ? '?' : ''}: ${field.ts || (field.type === 'object' ? 'Record<string, unknown>' : field.type)}${field.nullable ? ' | null' : ''}`).join('; ') + ' }' : 'Record<string, never>';
 }
 const source = '// Generated from linguaflow/desktop_contract.json. Run node scripts/protocol-types.cjs.\n' +
-  "import type { Bootstrap, Settings, State, Library, Item, Page, Caption, DeletedItem, CaptionLocation, OverlayOptions, Material } from './types';\n" +
+  "import type { Bootstrap, Settings, State, Library, Item, Page, Caption, DeletedItem, CaptionLocation, OverlayOptions, Material, APIConnectionsView } from './types';\n" +
   'export type RequestParams = {\n' + Object.entries(rendererMethods).map(([name, spec]) => `  '${name}': ${params(spec.params)};`).join('\n') + '\n};\n' +
   'export type RequestResults = {\n' + Object.entries(rendererMethods).map(([name, spec]) => `  '${name}': ${spec.result};`).join('\n') + '\n};\n' +
   'export type Method = keyof RequestParams;\n' +

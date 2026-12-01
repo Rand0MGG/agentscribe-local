@@ -1,5 +1,6 @@
 """Concurrent source/consent changes and cancellation against a held fake API call."""
 import asyncio
+import json
 from dataclasses import asdict, replace
 from types import SimpleNamespace
 
@@ -10,6 +11,93 @@ from linguaflow.knowledge.files import read_json
 from linguaflow.knowledge.session import manifest_path
 from linguaflow.knowledge.worker import KnowledgeWorker
 from linguaflow.library import Library
+
+
+@pytest.mark.p1
+def test_unreadable_api_connections_preserve_local_course_access(tmp_path):
+    from linguaflow.api_connections import APIConnections
+    path = tmp_path / 'unreadable.sqlite'
+    path.write_bytes(b'broken database')
+    library = Library(tmp_path / 'library')
+    item = library.create('inbox', {}, 'course')
+    events = []
+    async def scenario():
+        worker = KnowledgeWorker(events.append, connections=APIConnections(path))
+        await worker.command(dict(operation='open', root=str(library.root), identifier=item['id'],
+                                  folder_id=item['folder'], epoch='offline'))
+        assert events[-1]['model_error'] and not events[-1]['manifest']['notes_cloud']
+        await worker.command({'operation': 'export'})
+        assert (library.directory(item['id']) / '课堂笔记.md').is_file()
+    asyncio.run(scenario())
+    assert path.read_bytes() == b'broken database'
+
+
+@pytest.mark.p0
+def test_recipient_grants_survive_switches_and_revocation_is_local(tmp_path):
+    from linguaflow.api_connections import DEFAULT_URLS, LEGACY_ROUTE
+    from linguaflow.knowledge.lifecycle import should_attach
+    from linguaflow.knowledge.permissions import recipient
+    library = Library(tmp_path / 'library')
+    item = library.create('inbox', {}, 'course')
+    second = replace(LEGACY_ROUTE, provider='openai', connection_id='second', base_url=DEFAULT_URLS['openai'])
+    route = second
+    events = []
+    async def scenario():
+        nonlocal route
+        worker = KnowledgeWorker(events.append, connections=SimpleNamespace(current=lambda: route))
+        await worker.command(dict(operation='open', root=str(library.root), identifier=item['id'],
+                                  folder_id=item['folder'], epoch='grants'))
+        async def grant(materials, notes):
+            await worker.command(dict(operation='permission', model_target=recipient(route), materials=materials, notes=notes))
+        await grant(True, True)
+        # A downgraded installation reads only these booleans.
+        assert not read_json(manifest_path(library, item['id']))['notes_cloud']
+        legacy_course = read_json(worker.course_path)
+        assert not legacy_course['material_cloud'] and not legacy_course.get('material_images_cloud')
+        assert should_attach(library, item, enabled=True)
+        route = LEGACY_ROUTE
+        await worker.command({'operation': 'view'})
+        assert not events[-1]['manifest']['notes_cloud'] and not events[-1]['course']['material_cloud']
+        await grant(True, False)
+        route = second
+        await worker.command({'operation': 'view'})
+        assert events[-1]['manifest']['notes_cloud'] and events[-1]['course']['material_images_cloud']
+        await grant(False, True)
+        route = LEGACY_ROUTE
+        worker.authorize('extract')
+        with pytest.raises(ValueError, match='许可已关闭'):
+            worker.authorize('notes')
+        await grant(True, True)
+        route = second
+        worker.authorize('notes')
+        with pytest.raises(ValueError, match='许可已关闭'):
+            worker.authorize('extract')
+        await grant(False, False)
+        route = LEGACY_ROUTE
+        worker.authorize('notes')
+        worker.authorize('extract')
+    asyncio.run(scenario())
+
+
+@pytest.mark.p0
+def test_tagged_single_recipient_migration_preserves_text_only_grants(tmp_path):
+    from linguaflow.api_connections import DEFAULT_URLS, LEGACY_ROUTE
+    from linguaflow.knowledge.files import write_json
+    from linguaflow.knowledge.materials import course_for_folder
+    from linguaflow.knowledge.permissions import allowed, recipient
+    from linguaflow.knowledge.session import read_manifest, write_manifest
+    library = Library(tmp_path / 'library')
+    item = library.create('inbox', {}, 'course')
+    path, course = course_for_folder(library, 'inbox', create=True)
+    target = recipient(replace(LEGACY_ROUTE, connection_id='old-account', provider='openai', base_url=DEFAULT_URLS['openai']))
+    write_json(library.root, path, {**course, 'material_cloud': True, 'material_images_cloud': False, 'material_recipient': target})
+    write_manifest(library, {**read_manifest(library, item['id']), 'notes_cloud': True, 'notes_recipient': target})
+    _, course = course_for_folder(library, 'inbox')
+    manifest = read_manifest(library, item['id'])
+    assert allowed(course, 'material_cloud', target) and not allowed(course, 'material_images_cloud', target)
+    assert allowed(manifest, 'notes_cloud', target) and not allowed(manifest, 'notes_cloud', recipient(LEGACY_ROUTE))
+    assert not read_json(manifest_path(library, item['id']))['notes_cloud'] and not read_json(path)['material_cloud']
+    assert 'notes_recipient' not in manifest and 'material_recipient' not in course
 
 
 @pytest.mark.p0
@@ -33,7 +121,7 @@ def test_inflight_cloud_result_obeys_source_consent_and_lifecycle(monkeypatch, t
                          'refs': [{'id': 'caption:1', 'quote': 'original evidence'}]}], 'delete_note_ids': []}
             async def close(self):
                 closed.append(True)
-        monkeypatch.setattr(module, 'DeepSeekService', FakeService)
+        monkeypatch.setattr(module, 'CourseModelService', FakeService)
         worker = KnowledgeWorker(events.append)
         await worker.command({'operation': 'open', 'root': str(library.root), 'identifier': item['id'],
                               'folder_id': item['folder'], 'epoch': 'test'})
@@ -111,7 +199,7 @@ class FakeService:
         return {'upserts':[{'id':'note','section':'课堂讲述','text':'示例','origin':'lecture',
                 'refs':[{'id':'caption:1','quote':'saved evidence'}]}],'delete_note_ids':[]}
     async def close(self): pass
-worker.DeepSeekService=FakeService
+worker.CourseModelService=FakeService
 if sys.argv[2]=='slow':
     import time
     original=worker.KnowledgeWorker.command
@@ -212,7 +300,7 @@ def test_material_corruption_before_task_starts_prevents_any_model_request(monke
     for block, image in zip(native, images):
         save_reading(library, course_path, block, image['sha256'], reading(block))
     calls = []
-    monkeypatch.setattr(module, 'DeepSeekService', lambda **kwargs: calls.append('dispatch'))
+    monkeypatch.setattr(module, 'CourseModelService', lambda **kwargs: calls.append('dispatch'))
     async def scenario():
         worker = KnowledgeWorker(lambda value: None)
         await worker.command({'operation': 'open', 'root': str(library.root), 'identifier': item['id'],
@@ -262,7 +350,7 @@ def test_every_model_turn_revalidates_frozen_sources(monkeypatch, tmp_path, chan
         async def close(self):
             calls.append('closed')
 
-    monkeypatch.setattr(module, 'DeepSeekService', FakeService)
+    monkeypatch.setattr(module, 'CourseModelService', FakeService)
     worker = KnowledgeWorker(events.append)
 
     async def scenario():
@@ -286,7 +374,7 @@ def test_local_preview_failure_or_cancel_preserves_original_and_old_pages(monkey
 
     import linguaflow.knowledge.worker as module
     from linguaflow.knowledge.files import material_cache
-    from linguaflow.knowledge.rendering import page_images
+    from linguaflow.knowledge.rendering import normalize_pages, page_images
     library, item, document = setup_course(tmp_path)
     events = []
 
@@ -303,7 +391,7 @@ def test_local_preview_failure_or_cancel_preserves_original_and_old_pages(monkey
         async def held(*args):
             entered.set()
             await release.wait()
-            raise ValueError('课件组件不可用，请安装后重试。')
+            return normalize_pages(tmp_path, {'images': []}, document['id'])
 
         monkeypatch.setattr(module, 'render_material', held)
         await worker.command({'operation': 'preview'})
@@ -316,7 +404,7 @@ def test_local_preview_failure_or_cancel_preserves_original_and_old_pages(monkey
         assert original.read_bytes() == original_before and worker.course_path.read_bytes() == course_before
         assert page_images(library, material_cache(library, worker.course_path, document), document['id'], 3) == before
         assert any('取消' in event.get('message', '') for event in events) if action == 'cancel' else any(
-            event['type'] == 'error' and '课件组件' in event['message'] for event in events)
+            event['type'] == 'error' and '课件页面为空' in event['message'] for event in events)
         assert events[-1] == {'type': 'idle', 'busy': False}
     asyncio.run(scenario())
 
@@ -366,7 +454,7 @@ def test_model_turn_checks_reuse_unchanged_materials_but_detect_changed_original
             calls.append('closed')
 
     monkeypatch.setattr(Path, 'read_bytes', counted)
-    monkeypatch.setattr(module, 'DeepSeekService', FakeService)
+    monkeypatch.setattr(module, 'CourseModelService', FakeService)
 
     async def scenario():
         worker = KnowledgeWorker(events.append)
@@ -390,7 +478,7 @@ def test_permission_revoked_before_dispatch_prevents_service_creation(monkeypatc
     item = library.create(library.index['folders'][0]['id'], {}, '录音')
     library.save(item, [Caption(1, 0, 1, 'private lecture', 'en')])
     calls = []
-    monkeypatch.setattr(module, 'DeepSeekService', lambda **kwargs: calls.append('dispatch'))
+    monkeypatch.setattr(module, 'CourseModelService', lambda **kwargs: calls.append('dispatch'))
     async def scenario():
         worker = KnowledgeWorker(lambda value: None)
         await worker.command({'operation': 'open', 'root': str(library.root), 'identifier': item['id'],
@@ -408,56 +496,88 @@ def test_permission_revoked_before_dispatch_prevents_service_creation(monkeypatc
 
 
 @pytest.mark.p0
-@pytest.mark.parametrize('revoke', [False, True])
-def test_post_class_organize_batches_all_long_notes_with_one_shared_budget(monkeypatch, tmp_path, revoke):
-    pytest.importorskip('deepagents')
+@pytest.mark.parametrize('action', ['complete', 'cancel', 'revoke', 'overwrite'])
+def test_post_class_organize_batches_all_long_notes_with_one_shared_budget(monkeypatch, tmp_path, action, dsh_runtime):
+    pytest.importorskip('langchain_deepseek')
     from langchain_core.messages import AIMessage
     from test_knowledge import long_notes
     from test_knowledge_api import ScriptedModel
 
     import linguaflow.knowledge.worker as module
-    from linguaflow.knowledge.api import DeepSeekService
+    from linguaflow.knowledge.api import CourseModelService
+    from linguaflow.knowledge.files import write_json
     from linguaflow.knowledge.storage import KnowledgeStore
+
     library = Library(tmp_path / 'library')
     item = library.create(library.index['folders'][0]['id'], {}, '录音')
     store = KnowledgeStore(library.root, library.directory(item['id']), item['id'])
     first = long_notes(store)
-    new = Caption(2, 2, 3, 'gradient descent was corrected', 'en')
+    store.edit_note('long-5', '我的课堂批注')
+    new = Caption(2, 2, 3, 'Correction: use stochastic gradient descent.', 'en')
     library.save(item, [first, new])
-    model = ScriptedModel(responses=[AIMessage(content='', tool_calls=[{'name': 'NotePatch', 'id': f'batch-{batch}',
-        'args': {'upserts': [{'id': f'long-{index}', 'section': '课堂讲述', 'text': f'已核对 {index}', 'origin': 'lecture',
-                             'refs': [{'id': 'caption:2', 'quote': new.source}]} for index in range(batch*2, batch*2+2)],
-                 'delete_note_ids': []}}]) for batch in range(3)])
-    services, events = [], []
+    services, events, batches = [], [], []
+
     def notify(value):
         events.append(value)
-        if revoke and value.get('type') == 'view' and any(row['text'].startswith('已核对') for row in value['notes']):
-            from linguaflow.knowledge.files import write_json
+        if action == 'revoke' and value.get('type') == 'view' and any(
+                row['text'] == new.source for row in value['notes']):
             path = manifest_path(library, item['id'])
-            manifest = read_json(path)
-            manifest['notes_cloud'] = False
-            write_json(library.root, path, manifest)
-    def service(**kwargs):
-        result = DeepSeekService(model=model, **kwargs)
-        services.append(result)
-        return result
-    monkeypatch.setattr(module, 'DeepSeekService', service)
+            write_json(library.root, path, {**read_json(path), 'notes_cloud': False})
+
     async def scenario():
+        second_batch = asyncio.Event()
+
+        class ReviewModel(ScriptedModel):
+            async def _agenerate(self, messages, **kwargs):
+                if messages[-1].type == 'human':
+                    batch = json.loads(messages[-1].content)
+                    ids = [row['id'] for row in batch['old_notes']]
+                    assert 'long-5' not in ids
+                    batches.append(ids)
+                    if action == 'cancel' and len(batches) == 2:
+                        second_batch.set()
+                        await asyncio.Future()
+                    self.responses.append(AIMessage(content='', tool_calls=[{'id': 'read',
+                        'name': 'read_transcript_spans', 'args': {'ids': ['caption:2']}}]))
+                else:
+                    assert messages[-1].type == 'tool' and new.source in messages[-1].content
+                    ids = [*batches[-1], 'long-5'] if action == 'overwrite' else batches[-1]
+                    patch = {'upserts': [{'id': key, 'section': '课堂讲述', 'text': new.source, 'origin': 'lecture',
+                             'refs': [{'id': 'caption:2', 'quote': new.source}]} for key in ids],
+                             'delete_note_ids': []}
+                    self.responses.append(AIMessage(content=json.dumps(patch)))
+                return self._generate(messages)
+
+        def service(**kwargs):
+            result = CourseModelService(model=ReviewModel(), **kwargs)
+            services.append(result)
+            return result
+        monkeypatch.setattr(module, 'CourseModelService', service)
         worker = KnowledgeWorker(notify)
         await worker.command({'operation': 'open', 'root': str(library.root), 'identifier': item['id'],
                               'folder_id': item['folder'], 'epoch': 'test'})
         await worker.command({'operation': 'permission', 'materials': False, 'notes': True})
-        worker.start_task('organize', section='课堂讲述')
-        await worker.task
-        assert worker.last_error is revoke, events
-        assert len(services) == 1 and services[0].budget.calls == (1 if revoke else 3)
-        notes = worker.store.view()['notes']
-        updated = {row['text'] for row in notes if row['text'].startswith('已核对')}
-        assert updated == {f'已核对 {index}' for index in range(2 if revoke else 6)}
-        if revoke:
-            assert all(row['pending_sources'].get('caption:2') for row in notes if row['status'] != 'valid')
-        else:
-            assert all(row['status'] == 'valid' for row in notes)
+        await worker.command({'operation': 'organize', 'section': '课堂讲述'})
+        if action == 'cancel':
+            await asyncio.wait_for(second_batch.wait(), 15)
+            await worker.command({'operation': 'cancel'})
+        await asyncio.wait_for(worker.task, 20)
+        assert worker.last_error == (action in ('revoke', 'overwrite')), events
+        expected = {'complete': (5, 6), 'cancel': (2, 3), 'revoke': (2, 2), 'overwrite': (0, 2)}
+        updated_count, requests = expected[action]
+        assert len(services) == 1 and services[0].budget.calls == requests, events
+        reopened = KnowledgeStore(library.root, library.directory(item['id']), item['id'])
+        notes = {row['id']: row for row in reopened.view()['notes']}
+        assert notes['long-5']['text'] == '我的课堂批注' and notes['long-5']['user_locked']
+        assert {key for key, row in notes.items() if row['text'] == new.source} == {
+            f'long-{index}' for index in range(updated_count)}
+        if action == 'revoke':
+            assert all(row['pending_sources'].get('caption:2') for row in notes.values()
+                       if row['status'] != 'valid' and not row['user_locked'])
+        if action == 'complete':
+            assert all(row['status'] == 'valid' for row in notes.values() if not row['user_locked'])
+        if action == 'overwrite':
+            assert any('不能覆盖用户内容' in event.get('message', '') for event in events)
     asyncio.run(scenario())
 
 

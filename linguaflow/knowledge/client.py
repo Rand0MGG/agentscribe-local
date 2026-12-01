@@ -66,9 +66,13 @@ class KnowledgeClient(Owner):
         self.state.reset()
         self.disconnected = False
         self.identifier = item['id']
+        # Provider SDKs also accept environment-supplied Authorization, project and custom headers.
+        # A registered endpoint must only receive credentials from its own connection.
+        environment = {key: value for key, value in python_environment().items()
+                       if not key.upper().startswith(('OPENAI_', 'DEEPSEEK_'))}
         self.process, self.worker_job = start_worker(
             knowledge_python(), 'linguaflow.knowledge.worker',
-            cwd=resource_root(), env=python_environment(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            cwd=resource_root(), env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, text=True, encoding='utf-8', bufsize=1)
         process = self.process
         def read():
@@ -114,7 +118,7 @@ class KnowledgeClient(Owner):
             if operation not in ('caption', 'saved', 'view'):
                 self.report_disconnected()
             return False
-        if operation in ('import', 'preview', 'extract', 'notes', 'organize', 'question'):
+        if operation in ('import', 'preview', 'extract', 'notes', 'organize', 'question', 'chat'):
             self.operation = operation
             self.state.receive({'type': 'status', 'busy': True})
         command = {'operation': operation, **value}
