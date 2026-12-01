@@ -5,7 +5,7 @@
 ## 2026-12-01 桌面审查修复与验证
 
 - Apple Silicon 上运行完整无音频套件，1,532 项通过，5 项 Windows 专用测试跳过，守卫记录的原生音频导入次数为零。覆盖已保存录音按时间重开、全半角查找保留原文、设置写入与退出顺序，以及启动器握手后等待 Electron 退出。
-- macOS APFS 隔离库验证了目录等价拼写、连续向同一文件导出，以及普通导出覆盖恢复备份后撤销旧回执。替换已有文件后注入回执错误，核对原文件身份和内容；核验期间再次保存，核对后写入的内容与原文件都能找回。Windows 路径实现保留原文件的 `ReplaceFileW` 事务与回滚，原生验收待 Windows runner。[导出回归](../tests/test_export_recovery_safety.py)
+- macOS APFS 隔离库验证了目录等价拼写、连续向同一文件导出，以及普通导出覆盖恢复备份后撤销旧回执。替换已有文件后注入回执错误，核对原文件身份和内容；核验期间再次保存，核对后写入的内容与原文件都能找回。[Windows CI（Python 3.12，`0038dfb`）](https://github.com/Rand0MGG/agentscribe-local/actions/runs/46693243863/job/142837920729)通过无音频套件；导出回归覆盖 `ReplaceFileW` 替换后路径与句柄版本一致、核验失败恢复原件，以及回滚期间新建的目标不被覆盖。使用隔离测试文件，未覆盖最终安装包或外接卷。[导出回归](../tests/test_export_recovery_safety.py)
 - 在独立的大小写敏感 APFS 镜像上另跑 4 项导出回归。实测 `Café.txt` 与 `CAFÉ.txt` 是不同目标，组合与分解形式的重音字母指向同一文件。
 - Apple Silicon 原生 Electron 通过 35 项交互和 12 项端到端检查。离线课程窗口覆盖快速修改两个独立设置、同一字幕再次定位、两条字幕起点相同时按引用 ID 定位及旧版按时间定位。回放使用模拟播放器，音频适配器另通过延迟定位、暂停、释放和旧回调检查。[交互探针](../desktop/scripts/interaction-probe.cjs)及[课程探针](../desktop/scripts/course-chat-probe.cjs)
 - 旧版本源码在没有 `node_modules` 和 `.venv` 的干净检出中，以 Node 24 和离线依赖缓存完成桌面前端、课程助手构建及 Mac Electron 资源封装。损坏缓存重取、错误校验、下载中断和并发写入均有回归。[打包测试](../tests/test_packaging.py)
