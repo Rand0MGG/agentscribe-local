@@ -50,7 +50,10 @@ class LibraryWorkflow(Owner):
         else:
             if not self.recording.flush():
                 raise ValueError('字幕尚未保存，请先重试保存或备份全部文字。')
-            if close_resources() is False:
+            self.recording.ensure_unlocked()
+            # A different recording cannot own the open player or note store.
+            # Folders may hold a linked course even outside the current recording.
+            if (item is None or 'parent' in item or self.contains_current(item)) and close_resources() is False:
                 raise ValueError('课程后台正在释放文件，请稍后重试。')
         if item is not None:
             check_library_access(data.library, item)
@@ -105,7 +108,11 @@ class LibraryWorkflow(Owner):
         if data.item:
             data.item = next((item for item in library.index['sessions'] if item['id'] == data.item['id']), None)
         self.adopted.emit(library)
-        self.worker.cleanup(old_root, verified)
+        try:
+            self.worker.cleanup(old_root, verified)
+        except OSError as exc:
+            # The preference has already committed. Preserve both copies.
+            self.completed([str(old_root)], f'新保存位置已生效，旧文件和迁移记录仍保留。{exc}')
 
     def completed(self, retained, error=''):
         self.release()

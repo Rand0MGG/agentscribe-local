@@ -45,9 +45,12 @@ def test_disconnected_recovery_uses_physical_temp_directory(desktop, tmp_path, m
             configured.symlink_to(physical, target_is_directory=True)
     else:
         configured = physical
-    def unavailable(_identifier):
-        raise OSError('recording volume unavailable')
-    monkeypatch.setattr(desktop.library, 'directory', unavailable)
+    # The writer follows its locked path, independently of the live index.
+    # Simulate the volume disappearing and optionally returning a different directory.
+    folder = desktop.recording_lock.path.parent
+    offline = folder.rename(tmp_path / 'offline')
+    if mapped_temp:
+        folder.mkdir()
     monkeypatch.setattr(tempfile, 'tempdir', str(configured))
     try:
         assert desktop._shutdown_save()
@@ -57,6 +60,10 @@ def test_disconnected_recovery_uses_physical_temp_directory(desktop, tmp_path, m
         assert 'Preserved source' in text and 'Preserved draft' in text
         assert not desktop.dirty and not desktop.save_error
     finally:
+        if mapped_temp:
+            assert not list(folder.iterdir())
+            folder.rmdir()
+        offline.rename(folder)
         if mapped_temp:
             assert configured.resolve() == physical.resolve()
             if os.name == 'nt':

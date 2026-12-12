@@ -74,6 +74,25 @@ def test_export_comparison_does_not_require_read_permission_for_replacement(tmp_
 
 
 @pytest.mark.p2
+@pytest.mark.parametrize('name', ['restore.json', 'RESTORE.Json'])
+@pytest.mark.parametrize('folder', [False, True])
+def test_legal_name_cannot_collide_with_trash_receipt(tmp_path, name, folder):
+    library = Library(tmp_path)
+    item = library.folder(name) if folder else library.create('inbox', {}, name)
+    path = library.directory(item['id'])
+    (path / 'original').write_bytes(b'keep')
+    token = library.trash(item)
+    reopened = Library(tmp_path)
+    entry, = reopened.deleted()
+    assert entry['name'] == name and entry['token'] == token
+    restored = reopened.restore_deleted(token)
+    assert restored == path and (restored / 'original').read_bytes() == b'keep'
+    assert not reopened.deleted()
+    reopened.purge_deleted(reopened.trash(item))
+    assert not reopened.deleted()
+
+
+@pytest.mark.p2
 def test_visible_trash_and_legacy_entries_coexist_without_migration(tmp_path):
     library = Library(tmp_path)
     old = library.create('inbox', {}, name='旧录音')
@@ -524,3 +543,53 @@ def test_legacy_folder_without_parent_identity_returns_at_library_level(tmp_path
     restored = lib.restore_deleted(token)
     assert restored.parent == lib.root and lib.directory(lesson['id']).parent == restored
     assert not (lib.directory(other['id']) / child['name']).exists()
+
+
+@pytest.mark.p1
+@pytest.mark.parametrize('copy_name', ['A 副本', 'Z 副本'])
+@pytest.mark.parametrize('whole_folder', [False, True])
+def test_restore_duplicate_recording_retains_both_and_allows_retry(tmp_path, copy_name, whole_folder):
+    from shutil import copytree
+
+    library = Library(tmp_path / 'library')
+    folder = library.folder('课程')
+    item = library.create(folder['id'], {}, 'M 录音')
+    original = library.directory(item['id'])
+    copy = copytree(original, library.directory('inbox' if whole_folder else folder['id']) / copy_name)
+    library.save(item, [Caption(1, 0, 1, '新版', 'zh')])
+    expected = (original / 'session.json').read_bytes()
+    old = (copy / 'session.json').read_bytes()
+    token = library.trash(folder if whole_folder else item)
+    with pytest.raises(ValueError, match='标识重复'):
+        library.restore_deleted(token)
+    assert [row['token'] for row in library.deleted()] == [token]
+    assert (copy / 'session.json').read_bytes() == old
+    assert library.directory(item['id']) == copy
+    copy.rename(tmp_path / 'outside')
+    library.restore_deleted(token)
+    assert library.directory(item['id']) == original
+    assert (original / 'session.json').read_bytes() == expected
+    assert not library.deleted()
+
+
+@pytest.mark.p1
+def test_restore_rolls_back_if_copy_appears_during_move(tmp_path, monkeypatch):
+    from pathlib import Path
+    from shutil import copytree
+
+    library = Library(tmp_path)
+    item = library.create('inbox', {}, 'A')
+    original = library.directory(item['id'])
+    token = library.trash(item)
+    rename = Path.rename
+
+    def concurrent_copy(source, target):
+        if target == original:
+            copytree(source, original.with_name('Z'))
+        return rename(source, target)
+
+    monkeypatch.setattr(Path, 'rename', concurrent_copy)
+    with pytest.raises(ValueError, match='仍在最近删除'):
+        library.restore_deleted(token)
+    assert library.deleted()[0]['token'] == token
+    assert not original.exists() and library.directory(item['id']) == original.with_name('Z')

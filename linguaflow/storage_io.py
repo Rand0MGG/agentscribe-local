@@ -349,7 +349,8 @@ def remove_owned(directory, name, expected, digest=None, is_directory=False, val
         return False
 
 
-def atomic_write(path, content, *, exclusive=False, expected_parent=None, expected_file=None, verify=None, outside=None):
+def atomic_write(path, content, *, exclusive=False, expected_parent=None, expected_file=None, verify=None, outside=None,
+                 check_directory=None):
     path = Path(path)
     with Directory(path.parent, outside=outside) as directory:
         if expected_parent is not None and identity(directory.info) != expected_parent:
@@ -393,6 +394,8 @@ def atomic_write(path, content, *, exclusive=False, expected_parent=None, expect
                     return result
             if identity(directory.stat(temporary)) != owned:
                 raise OSError('临时文件已被替换，保存未完成。')
+            if check_directory is not None:
+                check_directory(directory)
             directory.rename(temporary, path.name, exclusive=exclusive)
             return owned
         finally:

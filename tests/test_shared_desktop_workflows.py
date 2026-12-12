@@ -18,6 +18,128 @@ from tests.test_desktop_service import desktop as desktop
 from tests.test_desktop_service import drain
 
 
+@pytest.mark.p1
+def test_unacknowledged_source_switch_does_not_mute_next_level(desktop):
+    from threading import Event
+
+    desktop._create_recording(name='one')
+    desktop.session = SimpleNamespace(stop=lambda: None, deleteLater=lambda: None)
+    desktop.state = RecordingState.PAUSED
+    desktop.pending_source_revision = 1
+    desktop.stop()
+    desktop._finished(desktop.session)
+    drain(desktop)
+    assert desktop.pending_source_revision is None
+    desktop.new_recording()
+    desktop._create_recording(name='two')
+    events = []
+    desktop.output.connect(events.append)
+    desktop.session = SimpleNamespace(model_ready=Event())
+    desktop.state = RecordingState.STARTING
+    try:
+        desktop._source_changed(0)
+        desktop._level(.75)
+        assert desktop.state == RecordingState.LISTENING
+        assert desktop.snapshot()['capture']['volume_label'] != '正在切换…'
+        assert events[-1]['event'] == 'level' and events[-1]['data'] == .75
+    finally:
+        desktop.session = None
+        desktop.state = RecordingState.IDLE
+
+
+@pytest.mark.p0
+def test_recording_save_follows_lock_after_index_selects_duplicate(desktop):
+    from shutil import copytree, ignore_patterns
+
+    from linguaflow.library_access import acquire_recording_lock
+
+    library = desktop.library
+    other = library.create('inbox', {}, 'other')
+    desktop._create_recording(name='Z')
+    root = library.directory(desktop.item['id'])
+    desktop.recording_lock = acquire_recording_lock(root)
+    desktop.session = object()
+    desktop.state = RecordingState.LISTENING
+    try:
+        library.begin(desktop.item, {})
+        desktop._caption(Caption(1, 0, 1, 'first', 'en'))
+        desktop._save()
+        drain(desktop)
+        copy = copytree(root, root.with_name('A'), ignore=ignore_patterns('.recording.lock*'))
+        copied = library._read(copy / 'session.json')
+        copied['captions'][0]['source'] = 'backup-only'
+        library._write(copy / 'session.json', copied)
+        before = {p.name: p.read_bytes() for p in copy.iterdir()}
+        desktop.rename(other['id'], 'other-renamed')
+        assert library.directory(desktop.item['id']) == copy
+        desktop._caption(Caption(2, 1, 2, 'second', 'en'))
+        desktop._save()
+        drain(desktop)
+        assert not desktop.dirty and not desktop.save_error
+        assert [c['source'] for c in library._read(root / 'session.json')['captions']] == ['first', 'second']
+        assert all('second' in (root / name).read_text(encoding='utf-8-sig') for name in ('定稿.srt', '定稿.txt'))
+        assert before == {p.name: p.read_bytes() for p in copy.iterdir()}
+        desktop.values['beta_features'] = True
+        with pytest.raises(ValueError, match='副本'):
+            desktop.open_knowledge()
+    finally:
+        desktop.session = None
+        desktop.state = RecordingState.IDLE
+
+
+@pytest.mark.p0
+@pytest.mark.parametrize('change', ['directory', 'lock', 'metadata', 'during_save'])
+def test_changed_save_target_retains_ownership_and_allows_retry(desktop, change, monkeypatch):
+    from shutil import copytree
+
+    from linguaflow.library_access import acquire_recording_lock
+
+    library = desktop.library
+    desktop._create_recording(name='selected')
+    root = library.directory(desktop.item['id'])
+    lock = desktop.recording_lock = acquire_recording_lock(root)
+    original = {'directory': root, 'lock': lock.path}.get(change, root / 'session.json')
+    moved = original.with_name('retained')
+    if change != 'during_save':
+        original.rename(moved)
+    if change == 'directory':
+        copytree(moved, root)
+    elif change == 'lock':
+        original.write_bytes(b'other owner')
+    elif change == 'metadata':
+        data = library._read(moved)
+        data['session']['id'] = 'b' * 32
+        library._write(original, data)
+    else:
+        read = library._read
+
+        def replace_after_read(path):
+            document = read(path)
+            if path == original and not moved.exists():
+                original.rename(moved)
+                library._write(original, dict(document, settings={'external': True}))
+            return document
+
+        monkeypatch.setattr(library, '_read', replace_after_read)
+    before = (root / 'session.json').read_bytes()
+    desktop._caption(Caption(1, 0, 1, 'mine', 'en'))
+    desktop._save('complete')
+    drain(desktop)
+    assert desktop.save_error and desktop.dirty and desktop.recording_lock is lock
+    if change == 'during_save':
+        assert moved.read_bytes() == before and read(original)['settings'] == {'external': True}
+        monkeypatch.setattr(library, '_read', read)
+    else:
+        assert (root / 'session.json').read_bytes() == before
+    assert not (root / '定稿.txt').exists() and not (root / '定稿.srt').exists()
+    original.rename(original.with_name('replacement'))
+    moved.rename(original)
+    desktop.retry_save()
+    drain(desktop)
+    assert not desktop.save_error and not desktop.dirty and desktop.recording_lock is None
+    assert library.load(desktop.item)[1][0].source == 'mine'
+
+
 @pytest.mark.parametrize('enabled,consent,expected', [(True, True, 1), (True, False, 0), (False, True, 0)])
 @pytest.mark.p0
 def test_saved_consent_attaches_without_opening_course_window(desktop, monkeypatch, enabled, consent, expected):
@@ -344,3 +466,20 @@ def test_committed_migration_rejects_user_cancel_and_finishes(desktop, tmp_path,
         resume.set()
         drain(desktop)
     assert desktop.library.directory(item['id']).is_dir() and not desktop.library_workflow.locks
+
+
+@pytest.mark.p2
+@pytest.mark.parametrize('suffix', ['.PDF', '.pptx'])
+def test_native_import_cancel_keeps_worker_and_queues_cancel(desktop, suffix):
+    desktop._create_recording(name='取消原生导入')
+    desktop.values['beta_features'] = True
+    client = desktop.knowledge = KnowledgeClient(desktop)
+    client.identifier = desktop.item['id']
+    client.process = SimpleNamespace(poll=lambda: None)
+    try:
+        assert desktop.knowledge_command('import', {'path': 'slides' + suffix})
+        assert desktop.knowledge_command('cancel')
+        assert [command['operation'] for command in client.pending] == ['import', 'cancel']
+        assert client.connected
+    finally:
+        client.process = None

@@ -9,6 +9,7 @@ from linguaflow.core import Caption
 from linguaflow.knowledge.dsh_chat import evidence_scope
 from linguaflow.knowledge.storage import KnowledgeStore
 from linguaflow.library import Library
+from tests.knowledge_support import permission
 
 
 @pytest.mark.p0
@@ -103,8 +104,8 @@ def test_two_connections_route_same_model_without_reusing_grants_or_history(tmp_
         with pytest.raises(ValueError, match='允许'):
             await worker.command(dict(operation='chat', question='Should stay local'))
         with pytest.raises(ValueError, match='连接已变化'):
-            await worker.command(dict(operation='permission', materials=True, notes=True, model_target=first_target))
-        await worker.command(dict(operation='permission', materials=False, notes=True, model_target=second_target))
+            await worker.command(permission(worker, notes=True, model_target=first_target))
+        await worker.command(permission(worker, notes=True, model_target=second_target))
         for question in ['Second question', 'Question interrupted by switching twice']:
             await worker.command(dict(operation='chat', question=question))
             await worker.task
@@ -158,7 +159,7 @@ def test_real_dsh_question_reads_evidence_then_resumes_and_rejects_bad_quotes(tm
         await worker.command(dict(command, epoch='first'))
         with pytest.raises(ValueError, match='允许'):
             await worker.command(dict(operation='chat', question='What method?'))
-        await worker.command(dict(operation='permission', materials=False, notes=True))
+        await worker.command(permission(worker, notes=True))
         await worker.command(dict(operation='chat', question='What method?'))
         await worker.task
         assert worker.store.conversation(worker.manifest['course_id']), events[-3:]
@@ -229,7 +230,7 @@ def test_inflight_dsh_cancellation_or_revocation_reaps_host_and_publishes_nothin
         worker = module.KnowledgeWorker(events.append)
         await worker.command(dict(operation='open', root=str(library.root), identifier=item['id'],
                                   folder_id=item['folder'], epoch='test'))
-        await worker.command(dict(operation='permission', materials=False, notes=True))
+        await worker.command(permission(worker, notes=True))
         course = worker.manifest['course_id']
         if summarizing:
             route = worker.connections.current()

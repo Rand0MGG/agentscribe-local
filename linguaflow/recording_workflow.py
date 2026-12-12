@@ -4,6 +4,7 @@ from dataclasses import dataclass, field, replace
 
 from . import diagnostic_log as diag
 from .events import Owner, Signal, Timer
+from .library import RecordingTarget
 from .library_access import acquire_recording_lock
 from .recording_save import RecordingSaver
 from .recording_state import RecordingState
@@ -18,6 +19,7 @@ class RecordingData:
     item: object = None
     session: object = None
     lock: object = None
+    selected_directory: object = None
     state: RecordingState = RecordingState.IDLE
     captions: Transcript = field(default_factory=Transcript)
     preview: object = None
@@ -50,11 +52,26 @@ class RecordingWorkflow(Owner):
         self.saver = RecordingSaver(self)
         self.saver.completed.connect(self._saved)
         self.saver.completion_failed.connect(self._completion_failed)
-        self.saver.idle.connect(self.release_lock)
+        self.saver.idle.connect(self._release_after_save)
         self.autosave = Timer(self)
         self.autosave.setSingleShot(True)
         self.autosave.timeout.connect(self.save)
         self.knowledge = None
+
+    def _release_after_save(self):
+        # Shutdown owns the final unlock and must be able to report or retry it.
+        if not self.data.closing:
+            self.release_lock()
+
+    def ensure_unlocked(self):
+        """Do not carry an idle recording's failed unlock into a library edit."""
+        if self.data.lock is None:
+            return
+        try:
+            if not self.release_lock():
+                raise ValueError('请先完成录音保存。')
+        except (OSError, RuntimeError) as exc:
+            raise ValueError('录音锁尚未释放，请检查录音目录权限后重试。') from exc
 
     def start(self, settings, launch):
         """Acquire, mark durable start, launch, and recover failures as one transaction."""
@@ -64,10 +81,11 @@ class RecordingWorkflow(Owner):
             raise ValueError('正在退出，请等待当前任务结束。')
         if data.session is not None or data.state.active:
             raise ValueError('正在聆听，请先停止录音。')
+        data.pending_source_revision = None
         data.lock = acquire_recording_lock(data.library.directory(data.item['id']))
         begun = False
         try:
-            data.library.begin(data.item, asdict(settings))
+            data.library.begin(data.item, asdict(settings), RecordingTarget(data.selected_directory, data.lock))
             begun = True
             data.translating = settings.translate
             data.failure = ''
@@ -99,7 +117,7 @@ class RecordingWorkflow(Owner):
             factory = Session
         data = self.data
         session = factory(settings, self, runtime=runtime,
-                          recording_path=data.library.directory(data.item['id']) / '录音.wav')
+                          recording_path=data.lock.path.parent / '录音.wav')
         data.session = session
         diag.event('recording_session_link', session=getattr(session, 'log_session', None), recording_id=data.item['id'])
         for name, callback in callbacks.items():
@@ -142,10 +160,11 @@ class RecordingWorkflow(Owner):
         data = self.data
         if data.session is None and data.state.active:
             # A cancelled start can have a durable draft but no worker owner.
+            data.pending_source_revision = None
             data.state = RecordingState.IDLE
             if data.item:
                 state, _ = completion_state(data.library, data.item, data.captions.values(),
-                    translating=data.translating, failure=data.failure)
+                    translating=data.translating, failure=data.failure, lock=data.lock)
                 self.save(state)
             self.release_lock()
             return True
@@ -210,8 +229,9 @@ class RecordingWorkflow(Owner):
         for row in unfinished_translations(data.captions.values(), data.translating):
             caption(row)
         final_state, incomplete = completion_state(data.library, data.item, data.captions.values(),
-            translating=data.translating, failure=data.failure)
+            translating=data.translating, failure=data.failure, lock=data.lock)
         data.session = None
+        data.pending_source_revision = None
         data.state = RecordingState.STOPPING
         data.revision += 1
         data.dirty = data.item is not None
@@ -229,7 +249,13 @@ class RecordingWorkflow(Owner):
             return
         if state is not None:
             data.save_target = state
-        self.saver.submit(data.library.save, (data.generation, data.item['id']), data.revision, data.item,
+        save = data.library.save
+        target = RecordingTarget(data.selected_directory, data.lock)
+
+        def write(item, captions, state):
+            return save(item, captions, state, target)
+
+        self.saver.submit(write, (data.generation, data.item['id']), data.revision, data.item,
                           preview_captions(data.captions, data.preview), data.save_target)
 
     def flush(self, state=None):
@@ -293,7 +319,7 @@ def unfinished_translations(captions, translating):
             if translating and row.final and (not row.translation or row.translation_phase == 'initial') and not row.error]
 
 
-def completion_state(library, item, captions, *, translating, failure):
+def completion_state(library, item, captions, *, translating, failure, lock=None):
     rows = list(captions)
     incomplete = bool(translating and any(
         row.source and (row.error or not row.translation or row.translation_phase == 'initial') for row in rows))
@@ -301,7 +327,8 @@ def completion_state(library, item, captions, *, translating, failure):
         return 'incomplete', incomplete
     if item and not rows:
         try:
-            if not (library.directory(item['id']) / '录音.wav').exists():
+            path = lock.path.parent if lock else library.directory(item['id'])
+            if not (path / '录音.wav').exists():
                 return 'draft', False
         except (OSError, ValueError):
             return 'incomplete', False

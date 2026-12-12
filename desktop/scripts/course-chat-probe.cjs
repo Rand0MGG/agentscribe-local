@@ -1,5 +1,5 @@
 // Exercise a real Electron window, Python worker, embedded DSH loop and SQLite.
-// Only the remote model and its credential lookup are replaced during this probe.
+// Use a local model fixture and interrupt one synthetic edit before the SQLite write.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -21,6 +21,7 @@ from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 from linguaflow.core import Caption, Settings
 from linguaflow.knowledge.materials import import_material
+from linguaflow.knowledge.storage import KnowledgeStore
 from linguaflow.library import Library
 from scripts.test_no_audio import GUARD
 fixture, stub = map(Path,sys.argv[1:])
@@ -48,6 +49,11 @@ for name in ('课程录音 A','课程录音 B'):
         # Enough rows to scroll away from the source without adding course evidence.
         captions.extend(Caption(i, i + 8, i + 9, f'Observation {i}.', 'en', final=False) for i in range(2, 32))
     library.save(item, captions, 'complete')
+    if name == '课程录音 A':
+        store = KnowledgeStore(library.root, library.directory(item['id']), item['id'])
+        note = dict(id='personal', section='课堂讲述', text='编辑前', status='valid', revision=1, refs=[])
+        with store.connection() as db:
+            db.execute('INSERT INTO notes VALUES (?,?,?)', (note['id'], note['section'], json.dumps(note)))
 `, fixture, path.join(__dirname, 'course-chat-fixture.py')], {cwd: root, encoding: 'utf8'});
 
 let app;
@@ -108,6 +114,44 @@ async function run() {
   await chat.getByRole('tab', {name: '课件', exact: true}).click();
   await chat.getByRole('status').filter({hasText: /视觉读取 0\/1 页/}).waitFor();
   assert.equal(await chat.getByRole('checkbox', {name: '允许云端读取课件图像'}).isChecked(), false);
+  await chat.getByRole('tab', {name: '课堂笔记', exact: true}).click();
+  await chat.getByRole('button', {name: '个人编辑', exact: true}).click();
+  const editor = chat.getByRole('dialog', {name: '个人编辑'});
+  const draft = editor.getByRole('textbox', {name: '笔记内容'});
+  const save = editor.getByRole('button', {name: '保存', exact: true});
+  const reconnect = editor.getByRole('button', {name: '重新连接'});
+  const rename = (oldName, name) => main.evaluate(async ([oldName, name]) => {
+    const data = await window.agentScribe.request('bootstrap');
+    const row = data.library.sessions.find(item => item.name === oldName);
+    await window.agentScribe.request('item.rename', {identifier: row.id, name});
+  }, [oldName, name]);
+  await draft.fill('改名期间的草稿');
+  await rename('课程录音 B', '其他录音');
+  await rename('其他录音', '课程录音 B');
+  await save.click({timeout: 5000});
+  await editor.waitFor({state: 'hidden', timeout: 5000});
+  await chat.locator('article.note').getByText('改名期间的草稿', {exact: true}).waitFor();
+  await chat.getByRole('button', {name: '个人编辑', exact: true}).click();
+  await draft.fill('断线时的草稿');
+  // Renaming the active recording must release its files and notify the editor.
+  await rename('课程录音 A', '当前录音');
+  await reconnect.waitFor({timeout: 10000});
+  assert(await save.isDisabled());
+  await rename('当前录音', '课程录音 A');
+  await reconnect.click();
+  await reconnect.waitFor({state: 'hidden'});
+  assert.equal(await draft.inputValue(), '断线时的草稿');
+  await save.click(); // The fixture exits once before writing this edit.
+  await reconnect.waitFor({timeout: 10000});
+  assert(await save.isDisabled());
+  await draft.press('Escape');
+  assert.equal(await draft.inputValue(), '断线时的草稿');
+  await reconnect.click();
+  await reconnect.waitFor({state: 'hidden'});
+  assert.equal(await draft.inputValue(), '断线时的草稿');
+  await save.click();
+  await editor.waitFor({state: 'hidden'});
+  await chat.locator('article.note').getByText('断线时的草稿', {exact: true}).waitFor();
   await chat.getByRole('tab', {name: '对话', exact: true}).click();
   await chat.getByRole('button', {name: '模型与发送权限'}).click();
   await chat.getByRole('checkbox', {name: '允许云端处理已保存文字'}).click();
@@ -193,6 +237,9 @@ async function run() {
   await main.getByRole('button', {name: '课程录音 A', exact: true}).click();
   chat = await openChat();
   assert.equal(await chat.getByRole('log').locator('article').count(), 4);
+  await chat.getByRole('tab', {name: '课堂笔记', exact: true}).click();
+  await chat.locator('article.note').getByText('断线时的草稿', {exact: true}).waitFor();
+  await chat.getByRole('tab', {name: '对话', exact: true}).click();
   const rail = main.getByRole('navigation', {name:'主页面'});
   const conversation = rail.getByRole('button', {name:'对话', exact:true});
   const workbench = rail.getByRole('button', {name:'工作台', exact:true});
@@ -223,6 +270,30 @@ async function run() {
   await chat.getByRole('log').locator('article').last().getByText('上一轮的七个波段来自这句课堂原文。').waitFor();
   await conversation.click();
   await inlineLog.locator('article').last().getByText('上一轮的七个波段来自这句课堂原文。').waitFor();
+  await chat.getByRole('tab', {name: '课件', exact: true}).click();
+  const images = '允许云端读取课件图像', notes = '允许云端处理已保存文字';
+  await chat.getByRole('checkbox', {name: images, checked: false}).click();
+  await chat.getByRole('checkbox', {name: images, checked: true}).waitFor();
+  await main.getByRole('button', {name: '模型与发送权限'}).click();
+  const library = path.join(fixture, 'library'), barrier = path.join(library, '.hold-view');
+  fs.writeFileSync(barrier, '');
+  try {
+    await main.getByRole('checkbox', {name: notes, checked: true}).click();
+    const deadline = Date.now() + 5000;
+    while (!fs.existsSync(path.join(library, '.view-held'))) {
+      assert(Date.now() < deadline, 'Expected a pending permission view');
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    await chat.getByRole('checkbox', {name: images, checked: true}).click();
+  } finally {
+    fs.unlinkSync(barrier);
+  }
+  await chat.getByRole('checkbox', {name: images, checked: false}).waitFor();
+  await main.getByRole('checkbox', {name: notes, checked: false}).waitFor();
+  const json = (...parts) => JSON.parse(fs.readFileSync(path.join(library, '测试课程', ...parts), 'utf8'));
+  assert.equal(json('课程录音 A', 'knowledge', 'manifest.json').notes_cloud, false);
+  assert.equal(json('.agentscribe', 'course.json').material_images_cloud, false);
+  await main.getByRole('dialog', {name: '模型与发送权限'}).getByRole('button', {name: '关闭', exact: true}).click();
   await main.getByRole('button', {name: '课程录音 B', exact: true}).click();
   await chat.getByRole('tab', {name: '对话', exact: true}).click();
   await chat.getByRole('log').getByText('这节课，想问什么？').waitFor();
@@ -244,6 +315,9 @@ run().catch(async error => {
   console.error(error);
   for (const window of app?.windows() || []) {
     console.error(await window.locator('.knowledge-status').allTextContents().catch(() => []));
+    // Release only the probe's own synthetic draft if a check failed inside the dialog.
+    await window.getByRole('dialog', {name: '个人编辑'}).getByRole('button', {name: /^(取消|放弃修改)$/})
+      .click({timeout: 500}).catch(() => {});
   }
   process.exitCode = 1;
 })

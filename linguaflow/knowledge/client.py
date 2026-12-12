@@ -9,7 +9,7 @@ from uuid import uuid4
 from ..events import Connection, Owner, Signal, Timer, WaitLoop
 from ..process_platform import close_process_transport, start_worker, stop_worker
 from ..runtime_paths import knowledge_python, python_environment, resource_root
-from .lifecycle import KnowledgeState
+from .lifecycle import KnowledgeState, import_operation
 
 
 class KnowledgeClient(Owner):
@@ -51,12 +51,14 @@ class KnowledgeClient(Owner):
         return not self.disconnected and self.process is not None and self.process.poll() is None
 
     def report_disconnected(self):
+        if self.disconnected:
+            return
         self.disconnected = True
         self.state.receive({'type': 'disconnected', 'busy': False})
         self.changed.emit({'type': 'disconnected', 'message': '课程后台已停止，请重新连接；未保存的术语仍保留。',
                            'busy': False})
 
-    def open(self, library, item, captions=None):
+    def open(self, library, item, captions=None, *, directory_identity):
         if self.connected and self.identifier == item['id']:
             self.send('view')
             return
@@ -111,6 +113,7 @@ class KnowledgeClient(Owner):
             self.close()
             raise
         self.send('open', root=str(library.root), identifier=item['id'], folder_id=item['folder'], epoch=epoch,
+                  directory_identity=directory_identity,
                   live=None if captions is None else [asdict(caption) for caption in captions])
 
     def send(self, operation, **value):
@@ -119,7 +122,7 @@ class KnowledgeClient(Owner):
                 self.report_disconnected()
             return False
         if operation in ('import', 'preview', 'extract', 'notes', 'organize', 'question', 'chat'):
-            self.operation = operation
+            self.operation = import_operation(value['path']) if operation == 'import' else operation
             self.state.receive({'type': 'status', 'busy': True})
         command = {'operation': operation, **value}
         with self.condition:
@@ -155,8 +158,10 @@ class KnowledgeClient(Owner):
             self.state.reset()
             return True
         # Keep one resource owner throughout cleanup, including failures/retries.
-        self.disconnected = True
         self.closing, self.close_error = True, ''
+        # Closing invalidates the epoch, so the reader's eventual EOF cannot
+        # notify editors still displaying this recording.
+        self.report_disconnected()
         self.closing_changed.emit(True)
         def reap():
             error = ''

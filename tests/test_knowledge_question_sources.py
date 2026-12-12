@@ -16,6 +16,7 @@ from linguaflow.knowledge.readings import save_reading
 from linguaflow.knowledge.schemas import agent_content
 from linguaflow.knowledge.storage import KnowledgeStore
 from linguaflow.library import Library
+from tests.knowledge_support import permission
 
 
 @pytest.mark.p0
@@ -61,11 +62,12 @@ def test_partial_course_answers_use_available_text_and_keep_image_grant_separate
         worker.error = raise_error
         await worker.command(dict(operation='open', root=str(library.root), identifier=item['id'],
                                   folder_id=item['folder'], epoch='coverage'))
-        await worker.command(dict(operation='permission', materials=True, notes=False))
+        await worker.command(permission(worker, materials=True))
         with pytest.raises(ValueError, match='请先允许'):
             await worker.command(dict(operation=operation, question='老师怎么说？'))
         assert not dispatches
-        await worker.command(dict(operation='permission', materials=False, notes=True))
+        await worker.command(permission(worker, materials=False))
+        await worker.command(permission(worker, notes=True))
         for full_task in ('notes', 'organize'):
             with pytest.raises(ValueError, match='全页视觉读取'):
                 await worker.command(dict(operation=full_task))

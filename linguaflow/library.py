@@ -6,17 +6,36 @@ import re
 import shutil
 import stat
 import unicodedata
-from dataclasses import fields
+from dataclasses import dataclass, fields
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from .core import Caption, export_srt, export_txt
+from .file_lock import FileLock
 from .recording_document import read_recording_document
-from .storage_io import Directory, atomic_write, file_digest
+from .storage_io import Directory, atomic_write, file_digest, identity
 
 _CAPTION_FIELDS = tuple(field.name for field in fields(Caption))
+
+
+@dataclass(frozen=True)
+class RecordingTarget:
+    """The selected directory and its owned lock outlive index refreshes."""
+    info: os.stat_result
+    lock: FileLock | None
+
+    def check(self, directory):
+        if not os.path.samestat(self.info, directory.info) or not os.path.samestat(self.info, directory.path.stat()):
+            raise ValueError('录音目录已被替换，请恢复原目录后重试保存或备份全部文字。')
+        if self.lock is not None:
+            try:
+                owner = directory.stat(self.lock.path.name)
+            except FileNotFoundError as exc:
+                raise ValueError('录音锁已丢失，请备份全部文字后核对原目录。') from exc
+            if not stat.S_ISREG(owner.st_mode) or owner.st_ino != self.lock.identity:
+                raise ValueError('录音锁已变化，请核对原目录后重试保存或备份全部文字。')
 
 
 def default_recording_name(now: datetime | None = None) -> str:
@@ -97,8 +116,9 @@ class Library:
         return json.loads(path.read_text(encoding="utf-8-sig"))
 
     @staticmethod
-    def _write(path, value):
-        atomic_write(path, json.dumps(value, ensure_ascii=False, indent=2).encode('utf-8'))
+    def _write(path, value, *, check_directory=None):
+        return atomic_write(path, json.dumps(value, ensure_ascii=False, indent=2).encode('utf-8'),
+                            check_directory=check_directory)
 
     @staticmethod
     def validate_name(name):
@@ -143,6 +163,7 @@ class Library:
     def refresh(self):
         folders, sessions, paths, warnings = [], [], {}, []
         incomplete_imports = {}
+        duplicates = set()
 
         def scan(directory, parent=None):
             try:
@@ -180,12 +201,17 @@ class Library:
                     else:
                         marker = child / self.folder_file
                         self._safe(marker)
+                        if (not marker.exists() and (child / '.recording.lock.guard').is_file()
+                                and all(p.name == '.recording.lock.guard' for p in child.iterdir())):
+                            # A migration may leave a persistent lock sidecar at the old path.
+                            continue
                         identifier = self._read(marker)["id"] if marker.exists() else uuid5(NAMESPACE_URL, str(child)).hex
                         item = {"id": identifier, "name": child.name, "parent": parent}
                         target = folders
                     if not isinstance(identifier, str) or not re.fullmatch(r"[0-9a-f]{32}|inbox", identifier):
                         raise ValueError("无效的文件标识")
                     if identifier in paths:
+                        duplicates.add(identifier)
                         warnings.append(f"{child.name} 的标识重复，未载入副本；原文件不受影响。")
                         continue
                     paths[identifier] = child
@@ -199,6 +225,7 @@ class Library:
         self.index = {"folders": folders, "sessions": sorted(sessions, key=lambda x: x.get("created", ""), reverse=True)}
         self.paths, self.warnings = paths, warnings
         self._incomplete_imports = incomplete_imports
+        self._duplicate_ids = duplicates
 
     def directory(self, identifier):
         if not isinstance(identifier, str) or not re.fullmatch(r"[0-9a-f]{32}|inbox", identifier):
@@ -256,25 +283,49 @@ class Library:
         self.refresh()
         return next(i for i in self.index["sessions"] if i["id"] == item["id"])
 
-    def begin(self, item, settings):
-        path = self.directory(item["id"])
-        data = self._read(path / "session.json")
+    def _recording_for_write(self, item, target):
+        path = (self._safe(target.lock.path.parent) if target and target.lock is not None
+                else self.directory(item["id"]))
+        with Directory(path) as directory:
+            if target:
+                target.check(directory)
+            version = directory.file_version('session.json')
+            data = self._read(self._safe(path / 'session.json'))
+            if data['session']['id'] != item['id']:
+                raise ValueError('录音标识已变化，请核对原目录后重试保存或备份全部文字。')
+
+        def check_before_replace(current):
+            if target:
+                target.check(current)
+            if current.file_version('session.json') != version:
+                raise ValueError('保存期间录音信息已变化，请核对原目录后重试保存或备份全部文字。')
+
+        return path, data, check_before_replace
+
+    def begin(self, item, settings, target=None):
+        path, data, check = self._recording_for_write(item, target)
         if data["session"]["state"] != "draft" or (path / "录音.wav").exists():
             raise ValueError("已有录音不能被覆盖，请新建录音。")
         data["settings"] = settings
         data["session"]["state"] = "recording"
-        self._write(path / "session.json", data)
+        self._write(path / "session.json", data, check_directory=check)
         item["state"] = "recording"
 
-    def save(self, item, captions, state=None):
-        directory = self.directory(item["id"])
-        data = self._read(directory / "session.json")
+    def save(self, item, captions, state=None, target=None):
+        directory, data, check = self._recording_for_write(item, target)
         ordered = sorted(captions, key=lambda c: (c.start, c.id))
         data["captions"] = [{name: getattr(caption, name) for name in _CAPTION_FIELDS}
                             for caption in ordered]
         data["session"].update(state=state or data["session"]["state"],
                                name=data['session'].get('pending_name', directory.name))
-        self._write(directory / "session.json", data)
+        published = self._write(directory / "session.json", data, check_directory=check)
+
+        def check_snapshot(current):
+            if target:
+                target.check(current)
+            if identity(current.stat('session.json')) != published:
+                raise ValueError('保存期间录音已被替换，请核对原目录后重试保存或备份全部文字。')
+
         final = [c for c in ordered if c.final and c.source]
         for filename, render in [("定稿.srt", export_srt), ("定稿.txt", export_txt)]:
             path = directory / filename
@@ -284,7 +335,10 @@ class Library:
             encoded = text.replace('\n', os.linesep).encode('utf-8-sig')
             if _export_matches(path, encoded):
                 continue
-            atomic_write(path, encoded)
+            atomic_write(path, encoded, check_directory=check_snapshot)
+        if target:
+            with Directory(directory) as saved:
+                check_snapshot(saved)
         item["state"] = data["session"]["state"]
 
     def load(self, item):
@@ -345,11 +399,17 @@ class Library:
         token = uuid4().hex
         box = self._safe(trash / token)
         box.mkdir()
-        self._write(box / "restore.json", {"original": str(source.relative_to(self.root)),
+        # A legal user name may collide with the legacy receipt on folding filesystems.
+        receipt = '.restore.json' if source.name.casefold() == 'restore.json' else 'restore.json'
+        self._write(box / receipt, {"original": str(source.relative_to(self.root)),
                     "name": source.name, "deleted": datetime.now().isoformat(), "id": item["id"], "parent_id": parent_id})
         source.rename(self._safe(box / source.name))
         self.refresh()
         return token
+
+    def _read_receipt(self, box):
+        hidden = self._safe(box / '.restore.json')
+        return self._read(hidden if hidden.is_file() else self._safe(box / 'restore.json'))
 
     def deleted(self):
         result = []
@@ -362,7 +422,7 @@ class Library:
                     if not re.fullmatch(r'[0-9a-f]{32}', box.name):
                         continue
                     self._safe(box)
-                    data = self._read(box / "restore.json")
+                    data = self._read_receipt(box)
                     self.validate_stored_name(data['name'])
                     if not isinstance(data['deleted'], str):
                         continue
@@ -389,11 +449,36 @@ class Library:
             raise ValueError('最近删除条目已变化或标识重复，请刷新后重试。')
         return boxes[0]
 
+    def _restore_targets(self, source, destination):
+        """Check persisted IDs throughout the deleted tree before moving any files."""
+        targets = {}
+
+        def visit(directory, target):
+            metadata = self._safe(directory / 'session.json')
+            recording = metadata.is_file()
+            marker = metadata if recording else self._safe(directory / self.folder_file)
+            if marker.is_file():
+                data = self._read(marker)
+                item = data.get('session') if recording else data
+                identifier = item.get('id') if isinstance(item, dict) else None
+                if not isinstance(identifier, str) or not re.fullmatch(r'[0-9a-f]{32}|inbox', identifier):
+                    raise ValueError(f'“{directory.name}”的标识无效，请核对最近删除中的原件后重试。')
+                if identifier in self.paths or identifier in targets:
+                    raise ValueError(f'“{directory.name}”的标识重复，条目仍在最近删除。请先移出重复副本，再重试恢复。')
+                targets[identifier] = target
+            if not recording:
+                for child in directory.iterdir():
+                    if not child.name.startswith('.') and child.is_dir():
+                        visit(self._safe(child), target / child.name)
+
+        visit(source, destination)
+        return targets
+
     def restore_deleted(self, token):
         if not re.fullmatch(r"[0-9a-f]{32}", token):
             raise ValueError("无效的恢复标识")
         box = self._deleted_box(token)
-        data = self._read(box / "restore.json")
+        data = self._read_receipt(box)
         self.validate_stored_name(data["name"])
         source = self._safe(box / data["name"])
         original = self._safe(self.root / data["original"])
@@ -420,8 +505,18 @@ class Library:
             if parent != self.root and parent not in folders.values():
                 raise ValueError('找不到原文件夹，请先恢复原文件夹，再恢复其中的条目。')
         destination = self._destination(parent, original.name[:64].rstrip(" ."), unique=True)
+        targets = self._restore_targets(source, destination)
+        before = source.stat()
         source.rename(destination)
         self.refresh()
+        if any(identifier in self._duplicate_ids or self.paths.get(identifier) != path
+               for identifier, path in targets.items()):
+            # A conflicting copy may have appeared between the scan and the move.
+            if source.exists() or not os.path.samestat(before, self._safe(destination).stat()):
+                raise ValueError(f'恢复期间目录已变化，请核对 {destination} 和 {source}。')
+            destination.rename(source)
+            self.refresh()
+            raise ValueError('恢复后无法确认录音或文件夹位置，条目仍在最近删除。请核对重复副本后重试。')
         return destination
 
     def purge_deleted(self, token):

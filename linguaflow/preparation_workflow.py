@@ -60,7 +60,12 @@ class PreparationWorkflow(Owner):
         task.result.connect(self.result)
         task.download.connect(self.download)
         task.finished.connect(lambda: Timer.singleShot(0, lambda: self._finished(task)))
-        task.start()
+        try:
+            task.start()
+        except (OSError, RuntimeError):
+            self.worker = None
+            task.deleteLater()
+            raise
         return task
 
     def cancel(self):

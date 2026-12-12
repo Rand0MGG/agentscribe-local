@@ -12,6 +12,8 @@ from .events import Connection, Owner, Signal
 from .library import Library
 from .storage_io import Directory, atomic_write, checked_parent, file_digest, identity, remove_owned
 
+_LOCK_NAMES = {'.recording.lock', '.knowledge.lock', '.library-migration.lock'}
+
 
 class MigrationCancelled(Exception):
     pass
@@ -35,7 +37,7 @@ def library_entries(root, cancelled):
             raise MigrationCancelled('迁移已取消，原录音保留。')
         if path.is_symlink() or (hasattr(path, 'is_junction') and path.is_junction()):
             raise ValueError('保存目录包含快捷映射，请移除映射后重试；原文件未修改。')
-        if path.name.removesuffix('.guard') in ('.recording.lock', '.knowledge.lock', '.library-migration.lock'):
+        if path.name.removesuffix('.guard') in _LOCK_NAMES:
             continue
         relative = path.relative_to(root)
         if path.is_dir():
@@ -43,6 +45,55 @@ def library_entries(root, cancelled):
         elif path.is_file():
             files[relative] = path.stat().st_size
     return directories, files
+
+
+def _is_guard(directory, name, info):
+    if (not name.endswith('.guard') or name.removesuffix('.guard') not in _LOCK_NAMES
+            or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        return False
+    # Windows locks one byte, while POSIX keeps an empty sidecar.
+    if info.st_size == 1:
+        with os.fdopen(directory.open(name, os.O_RDONLY), 'rb') as stream:
+            return stream.read(2) == b'0'
+    return info.st_size == 0
+
+
+def _destination_remnants(target, cancelled, *, stage=None):
+    """Recognize only persistent lock guards and their ancestors. Never remove them."""
+    directories, guards = {}, {}
+    def visit(path):
+        if cancelled():
+            raise MigrationCancelled('迁移已取消，原录音保留。')
+        with Directory(path) as directory:
+            children = os.listdir(directory.fd if directory.fd is not None else path)
+            if path != target and not children:
+                raise ValueError('新目录已有其他目录，请选择空目录。')
+            for name in children:
+                child = path / name
+                if child == stage:
+                    continue
+                relative = str(child.relative_to(target))
+                info = directory.stat(name)
+                if stat.S_ISDIR(info.st_mode) and not getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    directories[relative] = identity(info)
+                    visit(child)
+                elif _is_guard(directory, name, info):
+                    guards[relative] = identity(info)
+                else:
+                    raise ValueError('新目录已有文件。请选择空目录，已有内容不会被覆盖。')
+    visit(target)
+    return directories, guards
+
+
+def _copy_attributes(source_info, fd, directory, name):
+    if hasattr(os, 'fchmod'):
+        os.fchmod(fd, stat.S_IMODE(source_info.st_mode))
+    stamp = (source_info.st_atime_ns, source_info.st_mtime_ns)
+    if os.utime in os.supports_fd:
+        os.utime(fd, ns=stamp)
+    else:
+        os.utime(directory.name(name), ns=stamp)
 
 
 def directory_ids(root, directories):
@@ -108,8 +159,7 @@ def _copy(source, target, target_handle, cancelled, progress):
             saved['journal_id'] = journal_id
             saved['journal_hash'] = file_digest(target_handle, journal.name)[1]
             return library, VerifiedCopy([(Path(p), h) for p, h in files], saved)
-    if any(target.iterdir()):
-        raise ValueError('新目录已有文件。请选择空目录，已有内容不会被覆盖。')
+    existing_dirs, guards = _destination_remnants(target, cancelled)
     stage_name = '.agentscribe-migration-' + uuid4().hex
     os.mkdir(target_handle.name(stage_name), **target_handle.kwargs())
     stage_id = identity(target_handle.stat(stage_name))
@@ -156,13 +206,7 @@ def _copy(source, target, target_handle, cancelled, progress):
                     outgoing.flush()
                     # Preserve recording/material times and permissions on the
                     # owned staging file, never through a replaceable source path.
-                    if hasattr(os, 'fchmod'):
-                        os.fchmod(outgoing.fileno(), stat.S_IMODE(before.st_mode))
-                    stamp = (before.st_atime_ns, before.st_mtime_ns)
-                    if os.utime in os.supports_fd:
-                        os.utime(outgoing.fileno(), ns=stamp)
-                    else:
-                        os.utime(dest.name(relative.name), ns=stamp)
+                    _copy_attributes(before, outgoing.fileno(), dest, relative.name)
                     os.fsync(outgoing.fileno())
                 value = digest.hexdigest()
                 if file_digest(origin, relative.name) != (identity(before), value):
@@ -179,10 +223,18 @@ def _copy(source, target, target_handle, cancelled, progress):
             if read_verified(root, relative, source_dirs) != (source_ids[str(relative)], digest):
                 raise OSError('原文件在校验后发生变化，原录音保留。')
         check()
-        if any(p != stage for p in target.iterdir()):
+        try:
+            current = _destination_remnants(target, cancelled, stage=stage)
+        except ValueError as exc:
+            raise FileExistsError('新目录已出现其他文件，迁移停止；已有内容未覆盖。') from exc
+        if current != (existing_dirs, guards):
             raise FileExistsError('新目录已出现其他文件，迁移停止；已有内容未覆盖。')
         for relative in directories:
             check()
+            if str(relative) in existing_dirs:
+                # Reuse only the pinned ancestor. Rollback never owns it.
+                target_dirs[str(relative)] = existing_dirs[str(relative)]
+                continue
             mkdir(target, relative, target_dirs)
             published.append((relative, target_dirs[str(relative)], None, True))
         # Stage files include generated folder identity markers.
@@ -219,6 +271,7 @@ def _copy(source, target, target_handle, cancelled, progress):
                                         if not written:
                                             raise OSError('迁移文件写入未推进')
                                         view = view[written:]
+                                _copy_attributes(os.fstat(incoming.fileno()), fd, dest, path.name)
                                 os.fsync(fd)
                             finally:
                                 outgoing.seek(0)
@@ -269,6 +322,25 @@ def _copy(source, target, target_handle, cancelled, progress):
             diag.exception('migration_stage_cleanup_failed', exc)
 
 
+def _keep_lock_directory(root, relative, expected, kept):
+    """Do not even quarantine a live lock or guard's parent during cleanup."""
+    with Directory(root / relative) as directory:
+        if identity(directory.info) != expected:
+            raise OSError('原目录已变化')
+        names = os.listdir(directory.fd if directory.fd is not None else directory.path)
+        for name in names:
+            info = directory.stat(name)
+            if kept.get(relative / name) == identity(info) or _is_guard(directory, name, info):
+                continue
+            if name in _LOCK_NAMES and stat.S_ISREG(info.st_mode) and name + '.guard' in names:
+                continue
+            raise OSError('原目录仍有其他文件')
+        if names:
+            kept[relative] = expected
+            return True
+    return False
+
+
 def finish_migration(root, target, verified):
     record = getattr(verified, 'record', None)
     if not record:
@@ -289,6 +361,7 @@ def finish_migration(root, target, verified):
                     raise OSError('原件在清理时发生变化')
         except (OSError, ValueError):
             retained.append(str(relative))
+    kept = {}
     for name in reversed(record['directories']):
         relative = Path(name)
         try:
@@ -296,6 +369,8 @@ def finish_migration(root, target, verified):
                     target, relative, record['target_dirs']) as dest:
                 if identity(dest.stat(relative.name)) != record['target_dirs'][name]:
                     raise OSError('目标目录已变化')
+                if _keep_lock_directory(root, relative, record['source_dirs'][name], kept):
+                    continue
                 if not remove_owned(origin, relative.name, record['source_dirs'][name], is_directory=True):
                     raise OSError('原目录非空或已变化')
         except (OSError, ValueError):
@@ -335,8 +410,12 @@ class LibraryMigration(Owner):
                 self.error = str(exc)
             finally:
                 self._finished.emit()
-        self.job = Thread(target=run)
-        self.job.start()
+        try:
+            self.job = Thread(target=run)
+            self.job.start()
+        except (OSError, RuntimeError) as exc:
+            self.job = None
+            raise OSError(f'无法启动迁移任务，请稍后重试：{exc}') from exc
         return True
 
     def cleanup(self, root, verified):
@@ -355,8 +434,13 @@ class LibraryMigration(Owner):
                 self.result = [str(exc)]
             finally:
                 self._finished.emit()
-        self.job = Thread(target=run)
-        self.job.start()
+        try:
+            self.job = Thread(target=run)
+            self.job.start()
+        except (OSError, RuntimeError) as exc:
+            self.job = None
+            self.cleaning = False
+            raise OSError(f'无法启动清理任务：{exc}') from exc
 
     def cancel(self):
         if not self.cleaning:

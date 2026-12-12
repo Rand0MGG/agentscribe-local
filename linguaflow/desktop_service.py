@@ -24,7 +24,7 @@ from .core import LANGUAGES, Settings, fold_width, translation_status
 from .desktop_knowledge import DesktopKnowledge
 from .desktop_library import DesktopLibrary
 from .desktop_models import DesktopModels
-from .desktop_protocol import CONTRACT, validate_params
+from .desktop_protocol import CONTRACT, response_lines, validate_params
 from .events import Connection, Dispatcher, Owner, Signal, Timer, Worker
 from .library import Library, default_recording_name
 from .library_access import (
@@ -101,6 +101,7 @@ class DesktopService(DesktopModels, DesktopLibrary, DesktopKnowledge, Owner):
     pending_source_revision = recording_field('pending_source_revision')
     session = recording_field('session')
     recording_lock = recording_field('lock')
+    _selected_directory = recording_field('selected_directory')
     state = recording_field('state')
     failure = recording_field('failure')
     save_error = recording_field('save_error')
@@ -180,6 +181,8 @@ class DesktopService(DesktopModels, DesktopLibrary, DesktopKnowledge, Owner):
         self.translating = bool(self.values['translate'])
         self.closing = False
         self.connection_lost = False
+        self.exit_code = 0
+        self._unlock_retries = 0
         self.frontend_handoff = None
         self.frontend_ready = False
         self.preparation_workflow = PreparationWorkflow(self)
@@ -401,12 +404,21 @@ class DesktopService(DesktopModels, DesktopLibrary, DesktopKnowledge, Owner):
         if self.dirty or self.save_error:
             raise ValueError('字幕尚未保存，请先重试保存或备份全部文字。')
         check_library_migration(self.library.root)
+        self.recording.ensure_unlocked()
 
     def _audio_metadata(self):
         item = self.item
-        audio = self.library.directory(item['id']) / '录音.wav' if item else None
-        self.has_audio = bool(audio and audio.is_file() and audio.stat().st_size > 44)
+        self.has_audio = False
         self.playback_metadata = {'duration': 0, 'supports_gain': False}
+        if not item:
+            return
+        try:
+            self._check_selected_directory()
+            audio = self.library.directory(item['id']) / '录音.wav'
+        except (OSError, ValueError) as exc:
+            self.emit('notice', {'text': '音频暂不可读取：' + str(exc), 'error': True})
+            return
+        self.has_audio = bool(audio and audio.is_file() and audio.stat().st_size > 44)
         if self.has_audio:
             from .playback_stream import PlaybackStream
             try:
@@ -583,6 +595,7 @@ class DesktopService(DesktopModels, DesktopLibrary, DesktopKnowledge, Owner):
         if not self.item or self.item['state'] != 'draft':
             draft = self.draft or {'name': default_recording_name(), 'folder': self.item['folder']}
             self._create_recording(folder_id=draft['folder'], name=draft['name'])
+        self._check_selected_directory()
         self._close_resources()
         # Session starts capture and loading in parallel. Do not scan model
         # caches or import inference environments on the command event loop.
@@ -719,6 +732,7 @@ class DesktopService(DesktopModels, DesktopLibrary, DesktopKnowledge, Owner):
         if self.item and 'pending_name' in self.item:
             try:
                 self._close_resources()
+                self._check_selected_directory()
                 self.library.rename(self.item, self.item['pending_name'])
                 self.refresh()
             except (OSError, ValueError) as exc:
@@ -765,7 +779,16 @@ class DesktopService(DesktopModels, DesktopLibrary, DesktopKnowledge, Owner):
         if completed:
             self.task_callbacks[name] = completed
         task.finished.connect(lambda: Timer.singleShot(0, lambda: self._task_finished(name, task, reply)))
-        task.start()
+        try:
+            task.start()
+        except (OSError, RuntimeError) as exc:
+            # Failed starts have no finished signal. Use the same completion
+            # path, including API replies and runtime ownership callbacks.
+            diag.exception('desktop_task_start_failed', exc, task=name)
+            task.error = '无法启动后台任务，请稍后重试。'
+            task.error_kind = type(exc).__name__
+            self._task_finished(name, task, reply)
+            return task
         if reply is None:
             self.emit(name, {'busy': True})
         return task
@@ -880,6 +903,7 @@ class DesktopService(DesktopModels, DesktopLibrary, DesktopKnowledge, Owner):
         self._idle()
         if not self.item:
             raise ValueError('请先打开录音。')
+        self._check_selected_directory()
         if self.player is None:
             from .playback_controller import PlaybackController
             self.player = PlaybackController(self)
@@ -957,13 +981,32 @@ class DesktopService(DesktopModels, DesktopLibrary, DesktopKnowledge, Owner):
     def _shutdown_failed(self, error):
         self.status = error
         self.cancel_frontend()
+        self.emit('notice', {'text': error, 'error': True})
         self.changed()
 
     def _continue_close(self):
         if not self.closing or not self.shutdown.advance():
             return
         self.model_refresh.stop()
-        self._release_lock()
+        try:
+            self._release_lock()
+        except (OSError, ValueError, RuntimeError) as exc:
+            diag.exception('shutdown_unlock_failed', exc)
+            message = '无法释放录音锁，请检查录音目录权限后重试关闭。'
+            if not self.connection_lost:
+                self.shutdown.abort(message)
+                return
+            # EOF has no caller left to retry. Only the final unlock can get
+            # here, after all writers, recovery and runtime shutdown succeeded.
+            if self._unlock_retries < 3:
+                self._unlock_retries += 1
+                Timer.singleShot(250 * self._unlock_retries, self._continue_close)
+                return
+            self.shutdown.abort(message)
+            self.exit_code = 1
+            self.native_updater.close()
+            Timer.singleShot(0, Dispatcher.instance().quit)
+            return
         if self.frontend_handoff:
             from .frontend_switch import launch
             try:
@@ -997,10 +1040,14 @@ class DesktopService(DesktopModels, DesktopLibrary, DesktopKnowledge, Owner):
 
     def _recover_disconnected(self):
         from .recording_export import write_recovery
+        from .storage_io import identity
         name = '桌面中断-文字恢复-' + uuid4().hex + '.txt'
         try:
-            path = self.library.directory(self.item['id']) / name
-            write_recovery({'path': str(path), 'name': self.item['name']}, preview_captions(self.captions, self.preview))
+            directory = self.recording_lock.path.parent if self.recording_lock else self.library.directory(self.item['id'])
+            path = directory / name
+            write_recovery({'path': str(path), 'name': self.item['name'],
+                            'parent_identity': identity(self._selected_directory), 'target_version': ()},
+                           preview_captions(self.captions, self.preview))
         except (OSError, ValueError):
             # An unwritable recording volume must not discard the only remaining
             # transcript after its UI has crashed. The recovery path is unique.
@@ -1080,7 +1127,8 @@ def main():
 
     def send(value):
         try:
-            transport.write(json.dumps(value, ensure_ascii=False, allow_nan=False) + '\n')
+            for line in response_lines(value):
+                transport.write(line + '\n')
             transport.flush()
         except (BrokenPipeError, OSError):
             service.disconnected.emit()
@@ -1107,7 +1155,7 @@ def main():
     resources = ResourceMonitor(sampler_factory=lambda: ResourceSampler(root_pid=os.getppid()))
     resources.start()
     try:
-        return app.exec()
+        return app.exec() or service.exit_code
     finally:
         resources.close()
         # Electron acknowledges the closed event by ending its input pipe.

@@ -106,7 +106,12 @@ class ShutdownWorkflow(Owner):
             if runtime is not None:
                 job = self.release_job = RuntimeRelease(runtime, self)
                 job.finished.connect(lambda: Timer.singleShot(0, lambda: self._released(job)))
-                job.start()
+                try:
+                    job.start()
+                except (OSError, RuntimeError) as exc:
+                    self.release_job = None
+                    job.deleteLater()
+                    raise RuntimeError(f'无法启动推理环境释放任务，请重试关闭：{exc}') from exc
                 return False
             self.timer.stop()
             return True

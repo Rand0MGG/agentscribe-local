@@ -1,6 +1,6 @@
 const { EventEmitter } = require('node:events');
 const { spawn } = require('node:child_process');
-const { StringDecoder } = require('node:string_decoder');
+const { constants } = require('node:buffer');
 
 const VERSION = 1;
 const MAX_FRAME = 16 * 1024 * 1024;
@@ -10,8 +10,9 @@ class Service extends EventEmitter {
     super();
     this.sequence = 0;
     this.pending = new Map();
-    this.buffer = '';
-    this.decoder = new StringDecoder('utf8');
+    this.segments = [];
+    this.frameBytes = 0;
+    this.snapshot = null;
     this.closed = false;
     this.ready = false;
     this.preferencesError = '';
@@ -33,19 +34,48 @@ class Service extends EventEmitter {
     });
   }
 
+  decodeFrame(line) {
+    const part = JSON.parse(line);
+    if (!this.snapshot && part?.captionPart === undefined) return part;
+    // The backend writes one snapshot at a time. Never expose a partial page
+    // to an event subscriber or resolve a request with another recording's rows.
+    const { request, generation, revision, count, captionPart, text } = part;
+    const snapshot = this.snapshot ??= { request, generation, revision, count, length: 0, parts: [] };
+    if (!Number.isSafeInteger(count) || count < 2 || typeof text !== 'string' || !text ||
+        snapshot.request !== request || snapshot.generation !== generation || snapshot.revision !== revision ||
+        snapshot.count !== count || snapshot.parts.length !== captionPart ||
+        snapshot.length + text.length > constants.MAX_STRING_LENGTH) throw new Error('Invalid caption frame');
+    snapshot.length += text.length;
+    snapshot.parts.push(text);
+    if (snapshot.parts.length < count) return null;
+    this.snapshot = null;
+    const value = JSON.parse(snapshot.parts.join(''));
+    const page = value.event === 'captions' ? value.data : value.result?.captions ?? value.result?.page ?? value.result;
+    if ((value.id ?? null) !== request || page?.generation !== generation || (page?.revision ?? null) !== revision ||
+        !Array.isArray(page?.rows)) throw new Error('Invalid caption snapshot');
+    return value;
+  }
+
   receive(chunk) {
-    this.buffer += this.decoder.write(chunk);
-    if (Buffer.byteLength(this.buffer) > MAX_FRAME) {
-      this.fail(new Error('后台消息超过容量限制。请保留录音并重新打开应用。'));
-      this.child.stdin.end();
-      return;
-    }
-    let index;
-    while ((index = this.buffer.indexOf('\n')) >= 0) {
-      const line = this.buffer.slice(0, index);
-      this.buffer = this.buffer.slice(index + 1);
+    // Pipes may split UTF-8 characters or combine several JSONL frames. Count
+    // each frame's bytes once, without repeatedly decoding the whole prefix.
+    for (let start = 0; start < chunk.length;) {
+      const newline = chunk.indexOf(10, start);
+      const end = newline < 0 ? chunk.length : newline + 1;
+      this.frameBytes += end - start;
+      if (this.frameBytes > MAX_FRAME) {
+        this.fail(new Error('后台消息超过容量限制。请保留录音并重新打开应用。'));
+        this.child.stdin.end();
+        return;
+      }
+      this.segments.push(chunk.subarray(start, end));
+      start = end;
+      if (newline < 0) return;
+      const line = Buffer.concat(this.segments, this.frameBytes).toString('utf8');
+      this.segments = [];
+      this.frameBytes = 0;
       let value;
-      try { value = JSON.parse(line); } catch {
+      try { value = this.decodeFrame(line); } catch {
         this.fail(new Error('后台通信格式无效，请重新打开应用。'));
         this.child.stdin.end();
         return;
@@ -103,6 +133,9 @@ class Service extends EventEmitter {
   }
 
   fail(error) {
+    this.snapshot = null;
+    this.segments = [];
+    this.frameBytes = 0;
     for (const entry of this.pending.values()) {
       clearTimeout(entry.timer);
       entry.reject(error);

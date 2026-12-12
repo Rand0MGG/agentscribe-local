@@ -1,4 +1,5 @@
 """Native PDF/PPTX evidence extraction, bounded imports and stable course identity."""
+import asyncio
 import hashlib
 import posixpath
 import re
@@ -7,6 +8,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 from dataclasses import asdict
 from pathlib import Path
+from threading import Event
 from uuid import uuid4
 from zipfile import BadZipFile, ZipFile
 
@@ -172,6 +174,13 @@ def extract_material(path, cancel=None):
 def import_material(library, folder_id, path, cancel=None, *, prepared=None, artifacts=None):
     """Publish a native import or a validated rendered snapshot; no cloud calls or Qt imports."""
     course_path, course = course_for_folder(library, folder_id, create=True)
+    document, descriptor = _prepare_material(library, course_path, course, path, cancel, prepared, artifacts)
+    cancelled(cancel)
+    return _publish_document(library, course_path, document, descriptor)
+
+
+def _prepare_material(library, course_path, course, path, cancel, prepared=None, artifacts=None):
+    """Only build cache files. The owner alone may change the course pointer."""
     source = file_path(path)
     if not source.is_file() or source.stat().st_size > MAX_FILE_BYTES:
         raise ValueError('课件不存在或超过本次 64 MiB 输入预算。')
@@ -217,10 +226,10 @@ def import_material(library, folder_id, path, cancel=None, *, prepared=None, art
         finally:
             temporary.unlink(missing_ok=True)
     cancelled(cancel)
-    return _publish_document(library, course_path, document, artifacts, cancel)
+    return _prepare_snapshot(library, course_path, document, artifacts, cancel)
 
 
-def _publish_document(library, course_path, document, artifacts, cancel):
+def _prepare_snapshot(library, course_path, document, artifacts, cancel):
     """Build an immutable version before the single atomic course-pointer publication.
 
     Killing/cancelling the worker at any point leaves either the old complete version or
@@ -246,7 +255,10 @@ def _publish_document(library, course_path, document, artifacts, cancel):
         cancelled(cancel)
         write_json(library.root, destination / 'blocks.json', document)
     read_blocks(library, course_path, {'documents': [descriptor]})
-    cancelled(cancel)
+    return document, descriptor
+
+
+def _publish_document(library, course_path, document, descriptor):
     # Reload last, preserving approvals made while parsing/rendering was in progress.
     course = read_json(course_path)
     course['documents'] = [item for item in course['documents'] if item['id'] != document['id']] + [descriptor]
@@ -260,7 +272,18 @@ async def import_document(library, folder_id, path):
     if source.suffix.lower() not in IMPORT_SUFFIXES:
         raise ValueError('课件格式不支持，请选择 PDF、Office、网页、文本或图片。')
     if source.suffix.lower() in NATIVE_SUFFIXES:
-        return import_material(library, folder_id, source)
+        course_path, course = course_for_folder(library, folder_id, create=True)
+        stop = Event()
+        preparation = asyncio.create_task(asyncio.to_thread(_prepare_material, library, course_path, course, source, stop))
+        try:
+            document, descriptor = await asyncio.shield(preparation)
+        except asyncio.CancelledError:
+            stop.set()
+            # Do not report idle or allow a retry while the parser still owns files.
+            await asyncio.gather(preparation, return_exceptions=True)
+            raise
+        # No await between the commit and the worker's success notification.
+        return _publish_document(library, course_path, document, descriptor)
     if not source.is_file() or source.stat().st_size > MAX_FILE_BYTES:
         raise ValueError('课件不存在或超过本次 64 MiB 输入预算。')
     digest = hashlib.sha256(source.read_bytes()).hexdigest()

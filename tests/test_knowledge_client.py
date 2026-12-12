@@ -57,7 +57,7 @@ def wait_for(path):
         time.sleep(.01)
 
 try:
-    client.open(SimpleNamespace(root=Path(sys.argv[1]).parent), {'id':'test', 'folder':'inbox'})
+    client.open(SimpleNamespace(root=Path(sys.argv[1]).parent), {'id':'test', 'folder':'inbox'}, directory_identity=[1, 2])
     process = client.process
     # Hold publication while the output is empty: existence must mean ready.
     wait_for(pid_file.with_suffix('.publishing'))

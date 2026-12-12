@@ -1087,3 +1087,24 @@ def test_search_serializes_only_requested_window(desktop, monkeypatch):
     result = desktop.search('MATCH', 550)
     assert result['total'] == 650
     assert converted == [row['id'] for row in result['rows']] == list(range(550, 650))
+
+
+@pytest.mark.p1
+@pytest.mark.parametrize('operation', ['rename', 'trash', 'move'])
+def test_stale_workspace_cannot_edit_another_copy(desktop, operation):
+    from shutil import copytree
+
+    desktop._create_recording(name='原录音')
+    identifier = desktop.item['id']
+    folder = desktop.create_folder('移动目标')
+    original = desktop.library.directory(identifier)
+    copy = copytree(original, original.with_name('A'))
+    desktop.library.refresh()
+    assert desktop.library.directory(identifier) == copy
+    args = {'rename': ['新名称'], 'trash': [], 'move': [folder['id']]}
+    with pytest.raises(ValueError, match='重新打开'):
+        getattr(desktop, operation)(identifier, *args[operation])
+    assert original.is_dir() and copy.is_dir() and not desktop.deleted()
+    desktop.open_recording(identifier)
+    desktop.rename(identifier, 'B')
+    assert original.is_dir() and copy.with_name('B').is_dir()

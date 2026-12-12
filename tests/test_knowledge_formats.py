@@ -17,6 +17,7 @@ from linguaflow.knowledge.rendering import IMPORT_SUFFIXES, OFFICE_SUFFIXES, ima
 from linguaflow.library import Library
 from linguaflow.process_platform import spawn_options
 from linguaflow.runtime_paths import document_renderer
+from tests.knowledge_support import permission
 
 
 @pytest.mark.p2
@@ -469,7 +470,7 @@ def test_new_format_worker_previews_and_dispatches_every_actual_page(monkeypatch
         assert len(view['blocks']) == 4
         assert all(Path(row['preview_image_path']).is_file() for row in view['blocks'])
         assert not calls  # Local import/preview cannot upload anything.
-        await worker.command({'operation': 'permission', 'materials': True, 'notes': False})
+        await worker.command(permission(worker, materials=True))
         worker.start_task('extract')
         await worker.task
         assert calls == [1, 2, 3, 4]

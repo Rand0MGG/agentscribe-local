@@ -19,6 +19,7 @@ from linguaflow.knowledge.readings import load_readings, save_reading, visual_bl
 from linguaflow.knowledge.rendering import RENDER_VERSION, page_images, render_material
 from linguaflow.knowledge.worker import KnowledgeWorker
 from linguaflow.library import Library
+from tests.knowledge_support import permission
 
 
 def png(width=16, height=12, noisy=False):
@@ -126,7 +127,7 @@ def test_completed_pages_keep_their_original_model_across_route_changes(monkeypa
                                   folder_id=item['folder'], epoch='page-models'))
         for selected in (route, LEGACY_ROUTE):
             route = selected
-            await worker.command(dict(operation='permission', materials=True, notes=False, model_target=recipient(route)))
+            await worker.command(permission(worker, materials=True, model_target=recipient(route)))
             await worker.extract_batches(SimpleNamespace(read_page=read), worker.course_version(), route)
         rows = load_readings(library, path, document['id'])
         assert calls == [2] and rows[first.id] == legacy
@@ -169,14 +170,14 @@ def test_all_pages_resume_and_no_false_completion(monkeypatch, tmp_path, action)
         worker = KnowledgeWorker(events.append)
         await worker.command({'operation': 'open', 'root': str(library.root), 'identifier': item['id'],
                               'folder_id': item['folder'], 'epoch': 'visual'})
-        await worker.command({'operation': 'permission', 'materials': True, 'notes': False})
+        await worker.command(permission(worker, materials=True))
         worker.start_task('extract')
         if action != 'complete':
             await held.wait()
             if action == 'cancel':
                 await worker.command({'operation': 'cancel'})
             elif action == 'revoke':
-                await worker.command({'operation': 'permission', 'materials': False, 'notes': False})
+                await worker.command(permission(worker, materials=False))
             else:
                 (worker.course_path.parent / 'materials' / document['id'] / 'original.pptx').write_bytes(b'changed')
             release.set()
@@ -268,7 +269,7 @@ def test_legacy_text_consent_does_not_authorize_page_images(tmp_path):
                               'folder_id': item['folder'], 'epoch': 'old-consent'})
         with pytest.raises(ValueError, match='页面图像'):
             worker.start_task('extract')
-        await worker.command({'operation': 'permission', 'materials': False, 'notes': True})
+        await worker.command(permission(worker, notes=True))
         with pytest.raises(ValueError, match='全页视觉读取'):
             worker.start_task('notes')
     asyncio.run(scenario())

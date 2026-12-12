@@ -1,5 +1,6 @@
 """DesktopLibrary commands on the single DesktopService owner; no separate business state."""
 from dataclasses import asdict
+from os.path import samestat
 from pathlib import Path
 
 from .core import LANGUAGES
@@ -66,6 +67,7 @@ class DesktopLibrary:
         self.audio_stage = ''
         self.generation += 1
         self.revision = 0
+        self._selected_directory = self.library.directory(item['id']).stat() if item else None
         self.item = item
         self.draft = None if item else {'name': default_recording_name(), 'folder': self.library.ensure_default_folder()['id']}
         self._audio_metadata()
@@ -139,6 +141,12 @@ class DesktopLibrary:
         self.refresh()
         return item
 
+    def _check_selected_directory(self):
+        # An index refresh can select another copy with the same recording ID.
+        # Directory identity survives ordinary folder renames and moves.
+        if self.item and not samestat(self._selected_directory, self.library.directory(self.item['id']).stat()):
+            raise ValueError('当前录音与列表中的副本不一致，请刷新列表并重新打开目标录音。')
+
     def rename(self, identifier, name):
         if identifier is None and self.draft:
             self.library.validate_name(name)
@@ -146,6 +154,7 @@ class DesktopLibrary:
             self.changed()
             return
         item = self._find(identifier)
+        self._check_selected_directory()
         active_current = bool(self.session and self.item and identifier == self.item['id'])
         self.library_workflow.ensure_edit(item, activity=self.activity_snapshot(),
             close_resources=self._close_resources, rename_current=True)
@@ -180,6 +189,7 @@ class DesktopLibrary:
     def _edit_item(self, item):
         if self.closing:
             raise ValueError('正在退出，请稍后重试。')
+        self._check_selected_directory()
         self.library_workflow.ensure_edit(item, activity=self.activity_snapshot(), close_resources=self._close_resources)
 
     def deleted(self):
@@ -292,6 +302,7 @@ class DesktopLibrary:
             self.emit('notice', {'text': str(exc), 'error': True})
 
     def _library_adopted(self, library):
+        self._selected_directory = library.directory(self.item['id']).stat() if self.item else None
         self.emit('library-root', str(library.root))
         self.refresh()
 

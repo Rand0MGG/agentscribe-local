@@ -2,11 +2,15 @@
 import base64
 from pathlib import Path
 
+from .storage_io import identity
+
 
 class DesktopKnowledge:
     def attach_knowledge(self):
         from .knowledge.lifecycle import should_attach
         try:
+            if self.values['beta_features']:
+                self._check_selected_directory()
             if should_attach(self.library, self.item, enabled=self.values['beta_features']):
                 self.open_knowledge()
         except (OSError, ValueError, RuntimeError) as exc:
@@ -17,13 +21,15 @@ class DesktopKnowledge:
             raise ValueError('请先在设置中启用课程助手 Beta。')
         if not self.item:
             raise ValueError('请先新建或打开录音。')
+        self._check_selected_directory()
         if self.knowledge is None:
             from .knowledge.client import KnowledgeClient
             self.knowledge = KnowledgeClient(self, state=self.knowledge_state)
             self.knowledge.changed.connect(self._knowledge_event)
         if self.knowledge.identifier != self.item['id']:
             self.knowledge_state.reset()
-        self.knowledge.open(self.library, self.item, self.captions.values())
+        self.knowledge.open(self.library, self.item, self.captions.values(),
+                            directory_identity=identity(self._selected_directory))
 
     def _knowledge_event(self, value):
         self.emit('knowledge', self.knowledge_state.receive(value))
@@ -49,7 +55,9 @@ class DesktopKnowledge:
         if operation not in allowed or not isinstance(values or {}, dict):
             raise ValueError('不支持的课程操作。')
         if not self.values['beta_features'] or not self.knowledge or not self.knowledge.connected:
-            raise ValueError('课程后台未连接，请重新打开课程资料。')
+            message = '课程后台未连接，请重新打开课程资料。'
+            self._knowledge_event({'type': 'disconnected', 'message': message, 'busy': False})
+            raise ValueError(message)
         if not self.item or self.knowledge.identifier != self.item['id']:
             raise ValueError('当前录音已变化，请重新打开课程资料。')
         if self.session and operation in ('import', 'associate', 'terms', 'preview', 'extract', 'organize', 'question', 'chat'):

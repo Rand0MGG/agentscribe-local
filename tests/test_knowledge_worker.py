@@ -11,6 +11,7 @@ from linguaflow.knowledge.files import read_json
 from linguaflow.knowledge.session import manifest_path
 from linguaflow.knowledge.worker import KnowledgeWorker
 from linguaflow.library import Library
+from tests.knowledge_support import permission
 
 
 @pytest.mark.p1
@@ -48,7 +49,8 @@ def test_recipient_grants_survive_switches_and_revocation_is_local(tmp_path):
         await worker.command(dict(operation='open', root=str(library.root), identifier=item['id'],
                                   folder_id=item['folder'], epoch='grants'))
         async def grant(materials, notes):
-            await worker.command(dict(operation='permission', model_target=recipient(route), materials=materials, notes=notes))
+            await worker.command(permission(worker, model_target=recipient(route), materials=materials))
+            await worker.command(permission(worker, model_target=recipient(route), notes=notes))
         await grant(True, True)
         # A downgraded installation reads only these booleans.
         assert not read_json(manifest_path(library, item['id']))['notes_cloud']
@@ -125,7 +127,7 @@ def test_inflight_cloud_result_obeys_source_consent_and_lifecycle(monkeypatch, t
         worker = KnowledgeWorker(events.append)
         await worker.command({'operation': 'open', 'root': str(library.root), 'identifier': item['id'],
                               'folder_id': item['folder'], 'epoch': 'test'})
-        await worker.command({'operation': 'permission', 'materials': False, 'notes': True})
+        await worker.command(permission(worker, notes=True))
         worker.start_task('notes')
         await started.wait()
         if operation == 'revision':
@@ -133,7 +135,7 @@ def test_inflight_cloud_result_obeys_source_consent_and_lifecycle(monkeypatch, t
         elif operation == 'cancel':
             await worker.command({'operation': 'cancel'})
         elif operation == 'permission':
-            await worker.command({'operation': 'permission', 'materials': False, 'notes': False})
+            await worker.command(permission(worker, notes=False))
         elif operation == 'move':
             library.move(item, library.folder('移动后')['id'])
         else:
@@ -236,7 +238,10 @@ asyncio.run(worker.serve())
     try:
         write({'operation': 'open', 'root': str(library.root), 'identifier': item['id'],
                'folder_id': item['folder'], 'epoch': 'stream'})
-        write({'operation': 'permission', 'materials': False, 'notes': True})
+        opened = queue.get(timeout=8)
+        assert opened['type'] == 'view', opened
+        write(dict(operation='permission', session_id=item['id'], course_id=opened['manifest']['course_id'],
+                   model_target=opened['model_target'], notes=True))
         feeder.start()
         # Separate cold worker startup from the automatic-notes scheduling
         # deadline; a populated input backlog must not monopolize the event loop.
@@ -305,7 +310,7 @@ def test_material_corruption_before_task_starts_prevents_any_model_request(monke
         worker = KnowledgeWorker(lambda value: None)
         await worker.command({'operation': 'open', 'root': str(library.root), 'identifier': item['id'],
                               'folder_id': item['folder'], 'epoch': 'test'})
-        await worker.command({'operation': 'permission', 'materials': False, 'notes': True})
+        await worker.command(permission(worker, notes=True))
         worker.start_task('notes')
         original = worker.course_path.parent / 'materials' / document['id'] / 'original.pptx'
         original.write_bytes(b'changed before request')
@@ -356,7 +361,7 @@ def test_every_model_turn_revalidates_frozen_sources(monkeypatch, tmp_path, chan
     async def scenario():
         await worker.command({'operation': 'open', 'root': str(library.root), 'identifier': item['id'],
                               'folder_id': item['folder'], 'epoch': 'test'})
-        await worker.command({'operation': 'permission', 'materials': False, 'notes': True})
+        await worker.command(permission(worker, notes=True))
         worker.start_task('notes')
         await worker.task
         if change == 'unrelated':
@@ -460,7 +465,7 @@ def test_model_turn_checks_reuse_unchanged_materials_but_detect_changed_original
         worker = KnowledgeWorker(events.append)
         await worker.command({'operation': 'open', 'root': str(library.root), 'identifier': item['id'],
                               'folder_id': item['folder'], 'epoch': 'checks'})
-        await worker.command({'operation': 'permission', 'materials': False, 'notes': True})
+        await worker.command(permission(worker, notes=True))
         worker.start_task('notes')
         await worker.task
         assert calls == ['first', 'second', 'closed'] and worker.last_error
@@ -483,7 +488,8 @@ def test_permission_revoked_before_dispatch_prevents_service_creation(monkeypatc
         worker = KnowledgeWorker(lambda value: None)
         await worker.command({'operation': 'open', 'root': str(library.root), 'identifier': item['id'],
                               'folder_id': item['folder'], 'epoch': 'test'})
-        await worker.command({'operation': 'permission', 'materials': True, 'notes': True})
+        await worker.command(permission(worker, materials=True))
+        await worker.command(permission(worker, notes=True))
         worker.start_task(operation, 'What was said?' if operation == 'question' else '')
         path = worker.course_path if operation == 'extract' else manifest_path(library, item['id'])
         value = read_json(path)
@@ -556,7 +562,7 @@ def test_post_class_organize_batches_all_long_notes_with_one_shared_budget(monke
         worker = KnowledgeWorker(notify)
         await worker.command({'operation': 'open', 'root': str(library.root), 'identifier': item['id'],
                               'folder_id': item['folder'], 'epoch': 'test'})
-        await worker.command({'operation': 'permission', 'materials': False, 'notes': True})
+        await worker.command(permission(worker, notes=True))
         await worker.command({'operation': 'organize', 'section': '课堂讲述'})
         if action == 'cancel':
             await asyncio.wait_for(second_batch.wait(), 15)
@@ -624,3 +630,190 @@ def test_note_edit_receipt_follows_durable_write_and_missing_note_keeps_editor(t
             await worker.command({'operation': 'edit', 'id': 'missing', 'text': '保留编辑', 'request': 'receipt-2'})
         assert not any(event['type'] == 'note_saved' for event in events)
     asyncio.run(scenario())
+
+
+@pytest.mark.p2
+@pytest.mark.parametrize('suffix', ['.pdf', '.pptx'])
+def test_native_import_cancel_during_parse_and_after_commit(tmp_path, monkeypatch, suffix):
+    from threading import Event
+
+    from pypdf import PdfWriter
+    from test_knowledge import pptx
+
+    from linguaflow.knowledge import materials
+
+    library = Library(tmp_path / 'library')
+    item = library.create('inbox', {})
+    source = tmp_path / ('课件' + suffix)
+    if suffix == '.pdf':
+        writer = PdfWriter()
+        writer.add_blank_page(width=100, height=100)
+        writer.write(source)
+    else:
+        pptx(source)
+    original = source.read_bytes()
+    events = []
+    started, finished = Event(), Event()
+    extract = materials.extract_material
+
+    def held(path, cancel=None):
+        started.set()
+        try:
+            if cancel is not None:
+                assert cancel.wait(3)
+            return extract(path, cancel)
+        finally:
+            finished.set()
+
+    async def scenario():
+        worker = KnowledgeWorker(events.append)
+        await worker.command(dict(operation='open', root=str(library.root), identifier=item['id'],
+                                  folder_id='inbox', epoch='test'))
+        before = worker.course_path.read_bytes()
+        command = dict(operation='import', path=str(source))
+        monkeypatch.setattr(materials, 'extract_material', held)
+        await worker.command(command)
+        assert await asyncio.to_thread(started.wait, 3)
+        await asyncio.wait_for(worker.command(dict(operation='cancel')), 5)
+        assert finished.is_set() and worker.task.done()
+        assert worker.course_path.read_bytes() == before
+        assert source.read_bytes() == original
+        assert [e['type'] for e in events if e['type'] == 'status' and not e['busy']] == ['status']
+        assert '取消' in events[-2]['message'] and events[-1]['type'] == 'idle'
+        monkeypatch.setattr(materials, 'extract_material', extract)
+        events.clear()
+        await worker.command(command)
+        await asyncio.wait_for(worker.task, 5)
+        assert len(read_json(worker.course_path)['documents']) == 1
+        await worker.command(dict(operation='cancel'))
+        statuses = [e['message'] for e in events if e['type'] == 'status' and not e['busy']]
+        assert len(statuses) == 1 and '已在本地导入' in statuses[0]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.p0
+@pytest.mark.parametrize('first', ['notes', 'materials'])
+def test_revoking_both_purposes_from_one_view_is_order_independent(tmp_path, first):
+    library = Library(tmp_path / 'library')
+    item = library.create('inbox', {}, '双窗口许可')
+    events = []
+
+    async def scenario():
+        worker = KnowledgeWorker(events.append)
+        start = dict(operation='open', root=str(library.root), identifier=item['id'],
+                     folder_id=item['folder'], epoch='changes')
+        await worker.command(start)
+        await worker.command(permission(worker, materials=True))
+        await worker.command(permission(worker, notes=True))
+        assert worker.automatic
+        old_view = {key: permission(worker, **{key: False}) for key in ('notes', 'materials')}
+        await worker.command(old_view.pop(first))
+        assert worker.automatic == (first == 'materials')
+        await worker.command(old_view.popitem()[1])
+        assert not worker.automatic
+        reopened = KnowledgeWorker(events.append)
+        await reopened.command({**start, 'epoch': 'reload'})
+        assert not reopened.automatic
+        assert not events[-1]['manifest']['notes_cloud']
+        assert not events[-1]['course']['material_cloud'] and not events[-1]['course']['material_images_cloud']
+    asyncio.run(scenario())
+
+
+@pytest.mark.p0
+def test_permission_command_rejects_stale_scope_and_mixed_snapshot(tmp_path):
+    library = Library(tmp_path / 'library')
+    item = library.create('inbox', {}, '确认接收方')
+
+    async def scenario():
+        worker = KnowledgeWorker(lambda event: None)
+        await worker.command(dict(operation='open', root=str(library.root), identifier=item['id'],
+                                  folder_id=item['folder'], epoch='permission'))
+        course = worker.course_path.read_bytes()
+        manifest = manifest_path(library, item['id']).read_bytes()
+        change = permission(worker, notes=True)
+        for invalid in [dict(session_id='old'), dict(course_id='old'), dict(model_target='old'),
+                        dict(materials=False), dict(notes=1)]:
+            with pytest.raises(ValueError, match='许可'):
+                await worker.command({**change, **invalid})
+        assert not worker.automatic and worker.course_path.read_bytes() == course
+        assert manifest_path(library, item['id']).read_bytes() == manifest
+    asyncio.run(scenario())
+
+
+@pytest.mark.p0
+@pytest.mark.parametrize('purpose', ['notes', 'materials'])
+def test_failed_permission_write_keeps_durable_grant_and_pauses_automatic(tmp_path, monkeypatch, purpose):
+    from linguaflow.knowledge import worker as module
+    from linguaflow.knowledge.permissions import LEGACY_RECIPIENT
+    library = Library(tmp_path / 'library')
+    item = library.create('inbox', {}, '保存许可')
+
+    async def scenario():
+        worker = KnowledgeWorker(lambda event: None)
+        await worker.command(dict(operation='open', root=str(library.root), identifier=item['id'],
+                                  folder_id=item['folder'], epoch='permissions'))
+        await worker.command(permission(worker, notes=True))
+        await worker.command(permission(worker, materials=True))
+        course = worker.course_path.read_bytes()
+        manifest = manifest_path(library, item['id']).read_bytes()
+
+        def deny(*args):
+            raise PermissionError('denied')
+
+        with monkeypatch.context() as patch:
+            patch.setattr(module, 'write_manifest' if purpose == 'notes' else 'write_json', deny)
+            with pytest.raises(ValueError, match='许可未保存'):
+                await worker.command(permission(worker, **{purpose: False}))
+        assert not worker.automatic and worker.notes_allowed(LEGACY_RECIPIENT) and worker.images_allowed(LEGACY_RECIPIENT)
+        assert worker.course_path.read_bytes() == course and manifest_path(library, item['id']).read_bytes() == manifest
+        await worker.command(permission(worker, **{purpose: False}))
+        assert worker.images_allowed(LEGACY_RECIPIENT) == (purpose != 'materials')
+        assert worker.notes_allowed(LEGACY_RECIPIENT) == (purpose != 'notes')
+    asyncio.run(scenario())
+
+
+@pytest.mark.p2
+def test_personal_note_sqlite_lock_reports_local_failure_then_retries(tmp_path):
+    library = Library(tmp_path / 'library')
+    item = library.create('inbox', {}, '本地笔记')
+    events = []
+
+    async def scenario():
+        worker = KnowledgeWorker(events.append, connections=SimpleNamespace(current=lambda: None))
+        await worker.command(dict(operation='open', root=str(library.root), identifier=item['id'],
+                                  folder_id=item['folder'], epoch='local'))
+        note = dict(id='n1', section='lecture', text='原文', revision=1, status='valid', refs=[])
+        with worker.store.connection() as db:
+            db.execute('INSERT INTO notes VALUES(?,?,?)', ('n1', 'lecture', json.dumps(note)))
+        edit = dict(operation='edit', id='n1', text='个人修改')
+        with worker.store.connection() as other:
+            other.execute('BEGIN IMMEDIATE')
+            with pytest.raises(ValueError) as failed:
+                await worker.command({**edit, 'request': 'failed'})
+            worker.error(failed.value)
+        assert events[-1]['type'] == 'error'
+        assert all(key in events[-1]['message'] for key in ('本地', '占用', '保留', '重试'))
+        assert not any(event['type'] == 'note_saved' for event in events)
+        assert worker.store.view()['notes'][0]['text'] == '原文'
+        await worker.command({**edit, 'request': 'retry'})
+        assert any(event.get('request') == 'retry' and event['type'] == 'note_saved' for event in events)
+        saved = worker.store.view()['notes'][0]
+        assert saved['text'] == '个人修改' and saved['user_locked']
+    asyncio.run(scenario())
+
+
+@pytest.mark.p0
+def test_worker_rejects_duplicate_recording_before_creating_knowledge_files(tmp_path):
+    import shutil
+
+    from linguaflow.storage_io import identity
+    library = Library(tmp_path / 'library')
+    item = library.create('inbox', {}, 'Z')
+    selected = library.directory(item['id'])
+    copy = shutil.copytree(selected, selected.with_name('A'))
+    worker = KnowledgeWorker(lambda event: None)
+    with pytest.raises(ValueError, match='副本'):
+        asyncio.run(worker.command(dict(operation='open', root=str(library.root), identifier=item['id'],
+            folder_id=item['folder'], epoch='copy', directory_identity=identity(selected.stat()))))
+    assert not (copy / 'knowledge').exists() and not (selected / 'knowledge').exists()

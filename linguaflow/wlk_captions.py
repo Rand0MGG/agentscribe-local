@@ -249,6 +249,10 @@ class CaptionMapper:
                 return start + max(0, pos - lo) / max(1, hi - lo) * (end - start)
             return spans[-1][3] if spans else 0.
 
+        def language_at(pos):
+            index = bisect_right(spans, pos, key=lambda row: row[1])
+            return spans[index][4] if index < len(spans) else self.language
+
         # An actual upstream correction reopens affected rows instead of losing it.
         valid_end = min(stable_end, _common_prefix_end(self.last_text, text))
         keep = bisect_right(self.fixed, valid_end, key=lambda row: row[1])
@@ -293,6 +297,16 @@ class CaptionMapper:
         # SaT may revise submitted rows. Acoustic ends and ASR punctuation must
         # not manufacture a text boundary or protect an incorrect old cut.
         events, next_active, new_observed = [], [], {}
+        # Fixed boundaries do not freeze language detection. Correct those rows
+        # without reopening segmentation or replaying their neighbours.
+        for cid, _ in self.fixed:
+            old = self.previous[cid]
+            language = language_at(self.ranges[cid][0])
+            if old.language != language:
+                row = replace(old, language=language, revision=old.revision + 1,
+                              translation='', error='', translation_source='', translation_phase='')
+                self.previous[cid] = row
+                events.append(row)
         now, start = self.clock(), offset
         new_boundary_observed = {}
         fixed_ids = {row[0] for row in self.fixed}
@@ -349,8 +363,7 @@ class CaptionMapper:
                          and now - since >= self.lookahead)
             ready = done or bool(old and old.ready) or sat_ready or (stable and (
                 reason != '等待后文' or now - since >= self.lookahead))
-            span_index = bisect_right(spans, start, key=lambda row: row[1])
-            language = spans[span_index][4] if span_index < len(spans) else self.language
+            language = language_at(start)
             raw = text[start:end]
             visible_start = start + len(raw) - len(raw.lstrip())
             visible_end = end - len(raw) + len(raw.rstrip())
@@ -363,7 +376,7 @@ class CaptionMapper:
                                  or old.boundary_reason != reason)
             caption.segmentation_revision = ((old.segmentation_revision + int(structural_change))
                                              if old else 1)
-            if old:
+            if old and old.language == language:
                 caption.translation = old.translation
                 caption.error = old.error
                 caption.translation_source = old.translation_source
@@ -371,7 +384,7 @@ class CaptionMapper:
                 if old.translation_phase == 'final' and (old.source != source or not final
                         or old.segmentation_revision != caption.segmentation_revision):
                     caption.translation_phase = 'initial'
-            same = old and (old.source, old.final, old.start, old.end, old.ready, old.stable_source,
+            same = old and old.language == language and (old.source, old.final, old.start, old.end, old.ready, old.stable_source,
                            old.boundary_reason, old.asr_final, old.boundary_final, old.segmentation_revision) == (
                 caption.source, caption.final, caption.start, caption.end, caption.ready, caption.stable_source,
                 caption.boundary_reason, caption.asr_final, caption.boundary_final, caption.segmentation_revision)
@@ -379,6 +392,7 @@ class CaptionMapper:
                 caption.revision = old.revision + 1 if old else 1
                 changes = (['created'] if old is None else [name for name, changed in (
                     ('source', old.source != source),
+                    ('language', old.language != language),
                     ('boundary', structural_change),
                     ('timing', (old.start, old.end) != (caption.start, caption.end)),
                     ('confirmation', (old.stable_source, old.asr_final, old.boundary_final)

@@ -1,10 +1,16 @@
 """Relocation must preserve all data until copy, preference and cleanup succeed."""
 
+import errno
+import os
+import stat
+
 import pytest
 
 from linguaflow.core import Caption
 from linguaflow.library import Library
 from linguaflow.library_migration import MigrationCancelled, finish_migration, migrate_library
+from tests.test_desktop_service import desktop as desktop
+from tests.test_desktop_service import drain
 
 
 def populated(root):
@@ -189,13 +195,97 @@ def test_destination_changes_during_copy_never_overwritten(tmp_path):
 
 @pytest.mark.p0
 def test_volume_without_hardlinks_uses_exclusive_verified_copy(tmp_path, monkeypatch):
-    import errno
-    import os
     source, item, _ = populated(tmp_path/'old')
+    original = source.directory(item['id']) / '录音.wav'
+    if hasattr(os, 'fchmod'):
+        original.chmod(0o400)
+    os.utime(original, (1730000000, 1730000000))
+    before = original.stat()
     def unsupported(*args, **kwargs):
         raise OSError(errno.ENOTSUP, 'fixture exFAT volume')
     monkeypatch.setattr(os, 'link', unsupported)
     copied, verified = migrate_library(source, tmp_path/'external')
     assert copied.load(item)[1][0].source == 'original'
     assert not finish_migration(source.root, copied.root, verified)
-    assert (copied.directory(item['id'])/'录音.wav').is_file()
+    after = (copied.directory(item['id']) / '录音.wav').stat()
+    assert after.st_mtime_ns == before.st_mtime_ns
+    assert stat.S_IMODE(after.st_mode) == stat.S_IMODE(before.st_mode)
+
+
+@pytest.mark.p2
+def test_migration_can_return_to_guard_only_tree_without_unlinking_guards(desktop, tmp_path):
+    desktop._create_recording(name='课堂')
+    desktop._caption(Caption(1, 0, 1, 'round trip', 'en'))
+    desktop._save('complete')
+    drain(desktop)
+    original = desktop.library.root
+    target = tmp_path / 'destination'
+    notices = []
+    desktop.output.connect(lambda row: notices.append(row['data']) if row.get('event') == 'notice' else None)
+    desktop.migrate_library(str(target))
+    drain(desktop)
+    assert desktop.library.root == target
+    guards = {p: p.stat() for p in original.rglob('*.guard')}
+    assert len(guards) >= 2
+    desktop.migrate_library(str(original))
+    drain(desktop)
+    assert desktop.library.root == original and desktop.prefs.value('library_directory') == str(original)
+    assert desktop.library.load(desktop.item)[1][0].source == 'round trip'
+    assert all(os.path.samestat(info, p.stat()) for p, info in guards.items())
+    assert [n['text'] for n in notices if n.get('key') == 'migration'] == ['录音已迁移到新位置。'] * 2
+
+
+@pytest.mark.p0
+@pytest.mark.parametrize('unexpected', ['notes.txt', '.recording.lock', '.user.guard', '.recording.lock.guard'])
+def test_guard_only_target_exception_never_accepts_user_data_or_active_locks(tmp_path, unexpected):
+    source, _, _ = populated(tmp_path / 'source')
+    target = tmp_path / 'target'
+    subfolder = target / '录音'
+    subfolder.mkdir(parents=True)
+    (target / '.library-migration.lock.guard').touch()
+    extra = subfolder / unexpected
+    extra.write_bytes(b'keep me')
+    with pytest.raises(ValueError, match='已有文件'):
+        migrate_library(source, target)
+    assert extra.read_bytes() == b'keep me'
+
+
+@pytest.mark.p0
+def test_migration_rechecks_existing_guard_ancestors_after_copy(tmp_path):
+    source, item, _ = populated(tmp_path / 'source')
+    target = tmp_path / 'target'
+    folder = target / source.directory(item['id']).relative_to(source.root)
+    folder.mkdir(parents=True)
+    guard = folder / '.recording.lock.guard'
+    guard.touch()
+    def concurrent_change(_):
+        (folder / 'new.txt').write_bytes(b'new')
+    with pytest.raises(FileExistsError):
+        migrate_library(source, target, progress=concurrent_change)
+    assert guard.exists() and (folder / 'new.txt').read_bytes() == b'new'
+
+
+@pytest.mark.p0
+def test_read_only_fallback_rollback_preserves_reused_directories_and_guards(tmp_path, monkeypatch):
+    source, item, _ = populated(tmp_path / 'source')
+    original = source.directory(item['id']) / '录音.wav'
+    target = tmp_path / 'target'
+    folder = target / original.parent.relative_to(source.root)
+    folder.mkdir(parents=True)
+    guard = folder / '.recording.lock.guard'
+    guard.touch()
+    before = {p: p.stat() for p in target.rglob('*')}
+    if hasattr(os, 'fchmod'):
+        original.chmod(0o400)
+    def unsupported(*args, **kwargs):
+        raise OSError(errno.ENOTSUP, 'no hardlinks')
+    def fail_after_publish(*args, **kwargs):
+        assert (folder / original.name).read_bytes() == original.read_bytes()
+        raise OSError('journal failure')
+    monkeypatch.setattr(os, 'link', unsupported)
+    monkeypatch.setattr('linguaflow.library_migration.atomic_write', fail_after_publish)
+    with pytest.raises(OSError, match='journal failure'):
+        migrate_library(source, target)
+    assert set(target.rglob('*')) == set(before)
+    assert all(os.path.samestat(info, p.stat()) for p, info in before.items())
+    assert original.exists()

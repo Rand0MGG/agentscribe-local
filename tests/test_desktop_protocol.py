@@ -1,7 +1,9 @@
 """Contract drift and malformed requests must fail before business side effects."""
 import inspect
 import json
+import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -99,8 +101,6 @@ def test_generated_contract_check_handles_checkout_line_endings(tmp_path, line_e
 @pytest.mark.p1
 @pytest.mark.parametrize('bad', [b'{"incomplete":', b'[]'])
 def test_bridge_recovers_original_library_and_preserves_broken_preferences(tmp_path, bad):
-    import sys
-
     from linguaflow.library import Library
     lib = Library(tmp_path / '自选录音库')
     item = lib.create('inbox', {}, '原课堂')
@@ -160,3 +160,94 @@ const [python, prefs, library] = process.argv.slice(1);
     backups = list(tmp_path.glob('preferences.json.*.bak'))
     assert len(backups) == 1 and backups[0].read_bytes() == bad
     assert (lib.directory(item['id']) / 'session.json').read_bytes() == original
+
+
+@pytest.mark.p1
+def test_caption_frames_are_byte_bounded_and_reject_mixed_snapshots(monkeypatch):
+    from linguaflow import desktop_protocol
+
+    monkeypatch.setattr(desktop_protocol, 'MAX_FRAME_BYTES', 4096)
+    value = {'id': 4, 'result': {'generation': 3, 'revision': 7, 'rows': [{'source': '🖼' * 4096}]}}
+    lines = list(desktop_protocol.response_lines(value))
+    assert len(lines) > 1 and all(len(line.encode('utf-8')) + 2 <= 4096 for line in lines)
+    program = r"""
+const assert = require('node:assert/strict');
+const { Service } = require('./desktop/electron/service.cjs');
+const frames = require('node:fs').readFileSync(0, 'utf8').split('\n');
+for (const changed of [{ request: 5 }, { generation: 4 }, { revision: 8 }, { captionPart: 0 }]) {
+  const decoder = Object.create(Service.prototype);
+  assert.equal(decoder.decodeFrame(frames[0]), null);
+  assert.throws(() => decoder.decodeFrame(JSON.stringify({ ...JSON.parse(frames[1]), ...changed })));
+}
+const decoder = Object.create(Service.prototype);
+for (const frame of frames.slice(0, -1)) assert.equal(decoder.decodeFrame(frame), null);
+assert.equal(decoder.decodeFrame(frames.at(-1)).result.rows[0].source, '🖼'.repeat(4096));
+"""
+    subprocess.run(['node', '-e', program], cwd=Path(__file__).resolve().parents[1],
+                   input='\n'.join(lines).encode('utf-8'), check=True)
+
+
+@pytest.mark.p1
+def test_bridge_opens_complete_long_transcript_and_switches_generations(tmp_path):
+    from linguaflow.core import Caption
+    from linguaflow.library import Library
+
+    library = Library(tmp_path / '录音')
+    item = library.create('inbox', {}, '长课')
+    other = library.create('inbox', {}, '另一节课')
+    # Below 16 MiB in characters, above it in UTF-8 bytes. Use long rows to
+    # exercise the real wire limit without thousands of file reads or exports.
+    source = '图像 "A"\n🖼' * 1024
+    rows = [Caption(i, i, i+1, f'{i} {source}', 'zh', 'Image', final=False) for i in range(1200)]
+    library.save(item, rows, 'complete')
+    original = (library.directory(item['id']) / 'session.json').read_bytes()
+    program = r"""
+const assert = require('node:assert/strict');
+const { Service } = require('./desktop/electron/service.cjs');
+const [python, root, prefs, identifier, other] = process.argv.slice(1);
+const service = new Service(python, ['--no-audio', '--library', root, '--preferences', prefs]);
+const events = [];
+service.on('event', value => {
+  if (value.event === 'captions') events.push(value.data);
+});
+(async () => {
+  try {
+    const state = await service.request('recording.open', { identifier });
+    function check(page) {
+      assert.equal(page.generation, state.generation);
+      assert.equal(page.revision, state.revision);
+      assert.equal(page.start, 0);
+      assert.equal(page.total, 1200);
+      assert.equal(page.rows.length, page.total);
+      const source = '图像 "A"\n🖼'.repeat(1024);
+      page.rows.forEach((row, i) => {
+        assert.equal(row.id, i);
+        assert.equal(row.source, i + ' ' + source);
+        assert.equal(row.translation, 'Image');
+      });
+    }
+    assert.equal(events.length, 1);
+    check(events.shift());
+    check((await service.request('bootstrap')).captions);
+    check(await service.request('captions.page', { start: 200 }));
+    const request = { identifier, generation: state.generation, caption_id: 1199 };
+    const location = await service.request('captions.locate', request);
+    assert.equal(location.identifier, request.caption_id);
+    check(location.page);
+    const next = await service.request('recording.open', { identifier: other });
+    assert.notEqual(next.generation, state.generation);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].generation, next.generation);
+    assert.deepEqual(events[0].rows, []);
+    await assert.rejects(service.request('captions.locate', request), /录音内容已变化/);
+    await service.request('app.close');
+  } finally {
+    service.child.stdin.end();
+    await service.finished;
+  }
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    subprocess.run(['node', '-e', program, sys.executable, str(library.root), str(tmp_path / 'prefs.json'),
+                    item['id'], other['id']], cwd=Path(__file__).resolve().parents[1], check=True,
+                   timeout=60, env={**os.environ, 'AGENTSCRIBE_LOG_DIR': str(tmp_path / 'logs')})
+    assert (library.directory(item['id']) / 'session.json').read_bytes() == original

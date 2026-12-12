@@ -12,6 +12,34 @@ def line(text, start=0, end=1):
 
 
 @pytest.mark.p1
+@pytest.mark.parametrize('fixed', [False, True])
+def test_language_only_correction_replaces_translation_request(fixed):
+    from linguaflow.translation_context import ContextPlanner
+    from linguaflow.translation_queue import TranslationQueue
+
+    mapper = CaptionMapper('auto', predictor=lambda _: [], lookahead=0)
+    planner, queue = ContextPlanner(), TranslationQueue()
+
+    def update(language):
+        return mapper.update(dict(lines=[dict(line('chat'), detected_language=language)]), done=fixed)
+
+    initial, = update('en')
+    old, = planner.update_changes([initial])
+    queue.put_nowait(old)
+    initial.translation, initial.translation_source = '聊天', 'chat'
+    initial.translation_phase, initial.error = old.translation_phase, 'obsolete'
+    corrected, = update('fr')
+    assert corrected.id == initial.id and corrected.revision == initial.revision + 1
+    assert corrected.language == 'fr' and corrected.segmentation_revision == initial.segmentation_revision
+    assert not any((corrected.translation, corrected.translation_phase, corrected.translation_source, corrected.error))
+    request, = planner.update_changes([corrected])
+    queue.put_nowait(request)
+    assert not planner.accepts(old) and planner.accepts(request)
+    assert queue.pending[initial.id][0].language == 'fr'
+    assert not update('fr')
+
+
+@pytest.mark.p1
 def test_following_units_match_direct_counts_across_partial_words_and_stability_gaps(monkeypatch):
     value = 'abcDEF 一二三 beta?! gap xyZ 四五 alpha end'
     cuts = [1, 3, 6, 8, 10, 14, 18, 22, 24, 28, 34]

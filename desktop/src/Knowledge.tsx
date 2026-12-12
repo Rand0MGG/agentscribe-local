@@ -19,7 +19,8 @@ export function Knowledge({ onClose, active, recordingName, onSeek }: { onClose?
   const recipientLabel = useId(), textPermissionHelp = useId();
   const [editing, setEditing] = useState<any>(null), [text, setText] = useState('');
   const [selectedNote, setSelectedNote] = useState(''), [savingNote, setSavingNote] = useState(false);
-  const submittedNote = useRef<string | null>(null);
+  const submittedNote = useRef<{ request: string; id: string; recording: string } | null>(null);
+  const [editError, setEditError] = useState('');
   const [answer, setAnswer] = useState<any>(null), [usage, setUsage] = useState('');
   const submittedTerms = useRef<{ course: string; rows: Term[] } | null>(null);
   const reading = useRef<HTMLDivElement>(null), closeAction = useRef<() => void>(() => {});
@@ -56,7 +57,7 @@ export function Knowledge({ onClose, active, recordingName, onSeek }: { onClose?
       if (event === 'knowledge-close' && detached) { closeAction.current(); return; }
       if (event === 'state' && recording.current !== (data.item?.id ?? null)) {
         recording.current = data.item?.id ?? null;
-        identity.current = ''; resetChat();
+        identity.current = ''; resetChat(); submittedNote.current = null; setSavingNote(false);
         setAnswer(null); setPage(''); setSelectedNote(''); setSection(''); setQuestion(''); setUsage(''); setConnected(false); setView({});
         if (!data.item) setMessage('请先新建或打开录音。');
       }
@@ -97,10 +98,15 @@ export function Knowledge({ onClose, active, recordingName, onSeek }: { onClose?
         submittedTerms.current = null;
         setSavingTerms(false);
       }
-      if (data.type === 'note_saved' && data.request === submittedNote.current && submittedNote.current) {
+      const pendingNote = submittedNote.current;
+      if (data.type === 'note_saved' && pendingNote && data.request === pendingNote.request
+          && data.id === pendingNote.id && recording.current === pendingNote.recording) {
         submittedNote.current = null; setSavingNote(false); setEditing(null);
       }
-      if (data.type === 'error' || data.type === 'disconnected') { submittedTerms.current = null; setSavingTerms(false); submittedNote.current = null; setSavingNote(false); }
+      if (data.type === 'error' || data.type === 'disconnected') {
+        if (pendingNote && data.type === 'error') setEditError(data.message || '保存失败，请重试。');
+        submittedTerms.current = null; setSavingTerms(false); submittedNote.current = null; setSavingNote(false);
+      }
       if (data.type === 'disconnected') setConnected(false);
       if (data.type === 'answer' && detached) { setAnswer(data); setTab('课堂笔记'); }
       if (data.type === 'chat_activity' && submittedChat.current?.owner === identity.current &&
@@ -120,11 +126,15 @@ export function Knowledge({ onClose, active, recordingName, onSeek }: { onClose?
       if (data.message && !chatMessage) setMessage(data.message);
       if (typeof data.busy === 'boolean') setBusy(data.busy);
     });
-    request('knowledge.open').catch(error => setMessage(error.message));
+    reconnect();
     const escape = (event: KeyboardEvent) => { if (event.key === 'Escape' && !event.isComposing && !event.defaultPrevented && !document.querySelector('[role="dialog"],.popup')) closeAction.current(); };
     if (detached) document.addEventListener('keydown', escape);
     return () => { unsubscribe?.(); document.removeEventListener('keydown', escape); };
   }, [detached]);
+  function reconnect() {
+    setMessage('正在连接课程后台…');
+    request('knowledge.open').catch(error => setMessage(error.message));
+  }
   async function command(operation: string, values: Record<string, unknown> = {}) {
     try { await request('knowledge.command', { operation, values }); return true; }
     catch (error) { const info = (error as Error).message; setMessage(info); setChatNotice(info); return false; }
@@ -172,9 +182,14 @@ export function Knowledge({ onClose, active, recordingName, onSeek }: { onClose?
   const targetReady = connected && !!view.model_target && !!connection && connection.id === view.model_connection_id
     && connection.base_url === view.model_base_url && selected?.model === view.model_id;
   const notesAllowed = targetReady && !!view.manifest?.notes_cloud;
+  function setPermission(purpose: 'notes' | 'materials', enabled: boolean) {
+    // Both windows can still be displaying the previous view while a write is in flight.
+    return command('permission', { session_id: view.manifest?.session_id, course_id: view.manifest?.course_id,
+      model_target: view.model_target, [purpose]: enabled });
+  }
   const destination = targetReady ? `${view.model_name} · ${view.model_id}（${view.model_base_url}）` : '当前模型';
   const cloudPermission = <>
-    <label className="knowledge-permission"><input type="checkbox" aria-label="允许云端处理已保存文字" aria-describedby={`${recipientLabel} ${textPermissionHelp}`} disabled={!targetReady} checked={notesAllowed} onChange={event => command('permission', { model_target: view.model_target, materials: !!view.course?.material_images_cloud, notes: event.target.checked })} /><span id={recipientLabel}>允许将本段定稿、相关课件和笔记文字发送给{destination}，生成笔记与回答</span></label>
+    <label className="knowledge-permission"><input type="checkbox" aria-label="允许云端处理已保存文字" aria-describedby={`${recipientLabel} ${textPermissionHelp}`} disabled={!targetReady} checked={notesAllowed} onChange={event => setPermission('notes', event.target.checked)} /><span id={recipientLabel}>允许将本段定稿、相关课件和笔记文字发送给{destination}，生成笔记与回答</span></label>
     <p id={textPermissionHelp}>提问时，助手可按需查阅已有文字。{conversation && '追问时也会发送本段录音中来源仍有效的近期对话。'}查看课件原图需在“课件”中另行授权。录音保存在本机。关闭许可后停止后续请求，已发送内容无法撤回。</p>
   </>;
   async function submitChat(text: string) {
@@ -216,7 +231,7 @@ export function Knowledge({ onClose, active, recordingName, onSeek }: { onClose?
       <div className="material-reading" ref={reading}>{image && <img className="material-image" src={image} alt={`课件原页 ${block?.page || ''}`} />}
       {visual && <><h3>页面视觉解读（模型生成，需核对）</h3><div className="document-text">{visual.text}</div>{visual.preview_truncated && <p className="muted">文字预览；完整解读用于检索和笔记。</p>}</>}
       {block && <h3>原生文字</h3>}<div className="document-text">{block?.text || '先导入本课程课件。'}</div></div>
-      <label className="knowledge-permission"><input type="checkbox" aria-label="允许云端读取课件图像" aria-describedby={recipientLabel} disabled={!targetReady || !view.course} checked={targetReady && !!view.course?.material_images_cloud} onChange={event => command('permission', { model_target: view.model_target, materials: event.target.checked, notes: !!view.manifest?.notes_cloud })} /><span id={recipientLabel}>允许将本课程的页面图像和文字发送给{destination}，完整阅读课件</span></label>
+      <label className="knowledge-permission"><input type="checkbox" aria-label="允许云端读取课件图像" aria-describedby={recipientLabel} disabled={!targetReady || !view.course} checked={targetReady && !!view.course?.material_images_cloud} onChange={event => setPermission('materials', event.target.checked)} /><span id={recipientLabel}>允许将本课程的页面图像和文字发送给{destination}，完整阅读课件</span></label>
       <Button disabled={active || busy || !targetReady || !view.course?.material_images_cloud} onClick={() => command('extract')}>完整阅读并提取术语</Button>
     </>}
     {tab === '识别术语' && <><p>完整阅读会逐页查看课件，包括图表、公式和无文字页。模型解读仍需核对；候选术语勾选并保存后才用于 Qwen。</p>
@@ -244,14 +259,14 @@ export function Knowledge({ onClose, active, recordingName, onSeek }: { onClose?
       <div className="knowledge-row"><span>课后整理范围</span><Choice label="课后整理范围" value={section || '__all'} options={[{ value: '__all', label: '全课（过长时请选章节）' }, ...[...new Set<string>((view.notes || []).map((note: any) => note.section).filter(Boolean))].map(value => ({ value, label: value }))]} onChange={value => setSection(value === '__all' ? '' : value)} /></div>
       {!!view.notes?.length && <div className="note-list" role="listbox" aria-label="课堂笔记列表">{view.notes.map((row: any) => <button key={row.id} role="option" aria-selected={row.id === note?.id} className={row.id === note?.id ? 'selected' : ''} onClick={() => { setSelectedNote(row.id); setAnswer(null); }}>{row.section} · {{valid:'已核对',pending:'待核对新讲述',stale:'来源已变化'}[row.status as string]}{row.user_locked ? ' · 个人编辑' : ''}<br />{row.text.slice(0,75)}</button>)}</div>}
       <article className="note">{answer ? <><h3>模型回答（请结合引用核对）</h3><div className="document-text">{answer.answer}</div>{refs(answer.refs || [], answer.sources || view.sources)}</> : note ? <><h3>{note.section}</h3><p>{note.user_locked ? '个人编辑' : note.origin === 'material' ? '课件内容' : '课堂讲述'}</p>{note.status !== 'valid' && <p className="error">来源或后续讲述已变化，请重新核对。</p>}<div className="document-text">{note.text}</div>{refs(note.refs || [], view.sources)}</> : '暂无笔记。允许云端处理后，已保存的定稿原文会分批生成带引用笔记。'}</article>
-      <div className="knowledge-row equal"><Button disabled={busy || !notesAllowed} onClick={() => command('notes')}>更新笔记</Button><Button disabled={active || busy || !notesAllowed} onClick={() => command('organize', { section })}>课后整理</Button><Button disabled={busy || !note || !!answer} onClick={() => { setEditing({ ...note, recording: view.manifest?.session_id }); setText(note.text); }}>个人编辑</Button><Button disabled={busy} onClick={() => command('export')}>保存笔记文件</Button></div>
+      <div className="knowledge-row equal"><Button disabled={busy || !notesAllowed} onClick={() => command('notes')}>更新笔记</Button><Button disabled={active || busy || !notesAllowed} onClick={() => command('organize', { section })}>课后整理</Button><Button disabled={busy || !note || !!answer} onClick={() => { setEditError(''); setEditing({ ...note, recording: view.manifest?.session_id }); setText(note.text); }}>个人编辑</Button><Button disabled={busy} onClick={() => command('export')}>保存笔记文件</Button></div>
       <div className="question"><input maxLength={800} aria-label="课程问题" value={question} onChange={event => setQuestion(event.target.value)} placeholder="针对本次课程提问…" /><Button disabled={active || busy || !notesAllowed || !question.trim()} onClick={() => command('question', { question })}>提问</Button></div>
     </>}
     {isChat && conversation && <CourseChat key={identity.current} jump={jump} turns={conversation} eventSeq={view.event_seq} notesVersion={view.notes_version}
       attempt={attempt} draft={chatDraft} setDraft={setChatDraft} submit={submitChat} stop={stopChat}
       enabled={!busy && !active && notesAllowed} blockedReason={blockedReason} model={view.model_id || selected?.model || ''} allowed={notesAllowed}
       settings={() => setChatSettings(true)} references={turn => refs(turn.refs, turn.sources, true)} />}
-    </div>{(!isChat || !connected || taskBusy && !submittedChat.current) && <footer className="knowledge-footer">{!connected && <Button onClick={() => request('knowledge.open').catch(error => setMessage(error.message))}>重新连接</Button>}<span>{!isChat && (usage || '云端任务按输入与调用次数限额；不会上传录音。')}</span><Button disabled={!taskBusy} onClick={() => command('cancel')}>取消任务</Button></footer>}
+    </div>{(!isChat || !connected || taskBusy && !submittedChat.current) && <footer className="knowledge-footer">{!connected && <Button onClick={reconnect}>重新连接</Button>}<span>{!isChat && (usage || '云端任务按输入与调用次数限额；不会上传录音。')}</span><Button disabled={!taskBusy} onClick={() => command('cancel')}>取消任务</Button></footer>}
     {chatSettings && <Modal title="模型与发送权限" open width={500} onClose={() => setChatSettings(false)}>
       <div className="chat-preferences"><APIModelPicker state={api} disabled={taskBusy} />{cloudPermission}
         {chatNotice && <p role="alert" className="error">{chatNotice}</p>}
@@ -266,10 +281,29 @@ export function Knowledge({ onClose, active, recordingName, onSeek }: { onClose?
       setSelectedTerms([terms.length]); setDirty(true);
     }} />}
     {manageConnections && <Modal width={640} title="管理 API 连接" open onClose={() => setManageConnections(false)}><APIConnectionsManager state={api} /></Modal>}
-    {editing && <Modal title="个人编辑" description="保存后，自动整理会保留你的内容。" open onClose={() => { if (!savingNote) setEditing(null); }} actions={<><Button disabled={savingNote} onClick={() => setEditing(null)}>取消</Button><Button disabled={savingNote || busy || editing.recording !== view.manifest?.session_id} onClick={async () => {
-      const receipt = crypto.randomUUID(); submittedNote.current = receipt; setSavingNote(true);
-      if (!await command('edit', { id: editing.id, text, request: receipt })) { submittedNote.current = null; setSavingNote(false); }
-    }}>{savingNote ? '正在保存…' : '保存'}</Button></>}>{editing.recording !== view.manifest?.session_id && <p className="error">当前录音已变化。编辑内容仍保留，请返回原录音后保存，或取消编辑。</p>}<textarea aria-label="笔记内容" disabled={savingNote} value={text} onChange={event => setText(event.target.value)} rows={12} /></Modal>}
+    {editing && <Modal title="个人编辑" description="保存后，自动整理会保留你的内容。" open onClose={() => {
+      if (savingNote) return;
+      if (text !== editing.text) setEditError('草稿尚未保存。要放弃修改，请点击“放弃修改”。');
+      else setEditing(null);
+    }} actions={<>
+      {!connected && <Button onClick={reconnect}>重新连接</Button>}
+      <Button disabled={savingNote} onClick={() => setEditing(null)}>{text !== editing.text ? '放弃修改' : '取消'}</Button>
+      <Button disabled={savingNote || busy || editing.recording !== view.manifest?.session_id} onClick={async () => {
+        const pending = { request: crypto.randomUUID(), id: editing.id, recording: editing.recording };
+        submittedNote.current = pending; setSavingNote(true); setEditError('');
+        try {
+          await request('knowledge.command', { operation: 'edit', values: { id: pending.id, text, request: pending.request } });
+        } catch (error) {
+          if (submittedNote.current !== pending) return;
+          submittedNote.current = null; setSavingNote(false); setEditError((error as Error).message);
+        }
+      }}>{savingNote ? '正在保存…' : '保存'}</Button>
+    </>}>
+      {!connected ? <p role="status">{message} 草稿仍在此窗口，重连后可手动保存。</p>
+        : editing.recording !== view.manifest?.session_id && <p className="error">当前录音已变化。请返回原录音后保存，或放弃修改。</p>}
+      {editError && <p role="alert" className="error">{editError}</p>}
+      <textarea aria-label="笔记内容" disabled={savingNote} value={text} onChange={event => { setText(event.target.value); setEditError(''); }} rows={12} />
+    </Modal>}
     </main>
   </section>;
 }

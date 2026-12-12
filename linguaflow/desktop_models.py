@@ -1,6 +1,7 @@
 """DesktopModels commands on the single DesktopService owner; no separate business state."""
 import json
 
+from . import diagnostic_log as diag
 from .preparation_workflow import preparation_command
 
 
@@ -63,7 +64,14 @@ class DesktopModels:
             self._continue_close()
         check.result.connect(result)
         check.completed.connect(finished)
-        check.begin()
+        try:
+            check.begin()
+        except (OSError, RuntimeError) as exc:
+            diag.exception('model_check_start_failed', exc)
+            check.failure_reason = '无法启动后台检查，请稍后重试。'
+            result(None)
+            finished()
+            return
         self.emit('model-check', {'busy': True, 'message': '正在检查所选模型…'})
         self.changed()
 
@@ -162,8 +170,14 @@ class DesktopModels:
             return
         self.preparation_recovery = ''
         self.preparation_status = '正在准备所选模型与组件…'
-        self.preparation_workflow.start(lambda: self.preparation.run_command(command),
-                                        affects_runtime=kind != 'documents', beta_only=kind == 'documents')
+        try:
+            self.preparation_workflow.start(lambda: self.preparation.run_command(command),
+                                            affects_runtime=kind != 'documents', beta_only=kind == 'documents')
+        except (OSError, RuntimeError) as exc:
+            diag.exception('preparation_start_failed', exc)
+            self.preparation_status = '准备未完成：无法启动后台任务，请稍后重试。'
+            self.preparation_recovery = '重试'
+            self.emit('notice', {'text': self.preparation_status, 'error': True})
         self.changed()
 
     def _progress(self, value):

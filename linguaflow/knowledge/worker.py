@@ -4,6 +4,7 @@ import json
 import os
 import sqlite3
 import sys
+from copy import deepcopy
 from dataclasses import asdict, replace
 from threading import Thread
 
@@ -11,10 +12,12 @@ from .. import diagnostic_log
 from ..api_connections import LEGACY_ROUTE, APIConnections
 from ..core import Caption
 from ..library import Library
+from ..storage_io import identity as directory_identity
 from .api import CourseModelService, model_identity
 from .dsh_chat import evidence_scope, host_script, run_course_agent
 from .files import FileChecks, checked_path, local_path, material_cache, read_json, write_json, write_text
 from .glossary import compile_context, term_text
+from .lifecycle import import_operation
 from .materials import course_for_folder, import_document, locate_course, read_blocks
 from .permissions import LEGACY_RECIPIENT, allowed, recipient, set_grants
 from .readings import load_readings, save_reading, validate_reading, visual_blocks
@@ -53,6 +56,7 @@ class KnowledgeWorker:
         self.library.refresh()
         directory = self.library.directory(self.item['id'])
         if (local_path(directory) != local_path(self.store.path.parent.parent)
+                or directory_identity(directory.stat()) != self.directory_identity
                 or read_json(directory / 'session.json')['session']['id'] != self.item['id']):
             raise ValueError('录音位置已变化，请重新打开课程资料。')
         self.manifest = read_manifest(self.library, self.item['id'])
@@ -187,11 +191,50 @@ class KnowledgeWorker:
             self.task.cancel()
         self.automatic = False
 
+    def change_permission(self, value):
+        # Never accept a snapshot of both checkboxes. A stale view in either
+        # window must not re-grant a permission revoked by a previous command.
+        fields = value.keys() & {'materials', 'notes'}
+        if len(fields) != 1 or any(type(value[key]) is not bool for key in fields):
+            raise ValueError('请每次确认一项上传许可。')
+        if (value.get('session_id') != self.manifest['session_id']
+                or value.get('course_id') != self.manifest['course_id']):
+            raise ValueError('录音或课程关联已变化，请刷新课程资料后重新确认上传许可。')
+        target = recipient(self.connections.current())
+        if not target or value.get('model_target') != target:
+            raise ValueError('API 连接已变化，请刷新课程资料后重新确认上传许可。')
+        automatic = self.automatic
+        self.cancel()
+        try:
+            if 'materials' in value:
+                if not self.course:
+                    raise ValueError('课程资料不可用，请恢复或重新关联后再修改课件上传许可。')
+                course = deepcopy(self.course)
+                set_grants(course, target, material_cloud=value['materials'], material_images_cloud=value['materials'])
+                write_json(self.library.root, self.course_path, course)
+                self.course = course
+                self.automatic = automatic
+            else:
+                manifest = deepcopy(self.manifest)
+                set_grants(manifest, target, notes_cloud=value['notes'])
+                write_manifest(self.library, manifest)
+                self.manifest = manifest
+                self.automatic = has_notes_grant(manifest) and not self.material_error
+                self.last_error = False
+        except OSError as exc:
+            raise ValueError('上传许可未保存，原有许可仍有效。请检查录音库写入权限和剩余空间后重试。') from exc
+
     async def command(self, value):
         operation = value['operation']
         if operation == 'open':
             self.library = Library(value['root'])
             self.item = next(row for row in self.library.index['sessions'] if row['id'] == value['identifier'])
+            # This process builds a fresh index. It may encounter a same-ID
+            # backup before the recording selected in the desktop process.
+            directory = self.library.directory(self.item['id'])
+            self.directory_identity = directory_identity(directory.stat())
+            if value.get('directory_identity', self.directory_identity) != self.directory_identity:
+                raise ValueError('课程后台定位到另一份录音副本，请刷新列表并重新打开目标录音。')
             self.manifest = read_manifest(self.library, self.item['id'])
             if self.manifest['course_id']:
                 self.load_course()
@@ -201,7 +244,7 @@ class KnowledgeWorker:
                 self.manifest['asr_context'] = compile_context((Term(**row) for row in self.course['terms']),
                     ((row['id'], row['version']) for row in self.course['documents'])).to_dict()
                 write_manifest(self.library, self.manifest)
-            self.store = KnowledgeStore(self.library.root, self.library.directory(self.item['id']), self.item['id'], value['epoch'])
+            self.store = KnowledgeStore(self.library.root, directory, self.item['id'], value['epoch'])
             _, captions = self.library.load(self.item)
             self.store.saved(captions, authoritative=True)
             if value.get('live') is not None:
@@ -223,13 +266,14 @@ class KnowledgeWorker:
                 self.last_started = 0.
             return
         if operation == 'cancel':
+            if self.task is None or self.task.done():
+                return  # A late cancel cannot replace a completed task's outcome.
             self.cancel()
-            if self.task is not None and not self.task.done():
-                try:
-                    await self.task
-                    return  # The task reports completion after releasing its resources.
-                except asyncio.CancelledError:
-                    pass  # Cancelled before its coroutine entered the cleanup block.
+            try:
+                await self.task
+                return  # The task reports completion after releasing its resources.
+            except asyncio.CancelledError:
+                pass  # Cancelled before its coroutine entered the cleanup block.
             self.notify({'type': 'status', 'message': '课程任务已取消；点击更新笔记可继续自动更新，已保存内容保留。', 'busy': False})
             return
         self.identity()
@@ -240,7 +284,8 @@ class KnowledgeWorker:
                 raise ValueError('请先取消当前课程任务。')
             folder = next(row for row in self.library.index['folders']
                           if self.library.directory(row['id']) == local_path(self.course_path.parent.parent))
-            self.notify({'type': 'status', 'message': '正在本地读取课件，可取消。', 'busy': True, 'operation': 'import'})
+            self.notify({'type': 'status', 'message': '正在本地读取课件，可取消。', 'busy': True,
+                         'operation': import_operation(value['path'])})
             self.task = asyncio.create_task(self.import_task(folder['id'], value['path']))
         elif operation == 'terms':
             if value.get('course_id', self.course['id']) != self.course['id']:
@@ -259,22 +304,7 @@ class KnowledgeWorker:
                          'terms_version': fingerprint(value['terms'])})
             self.view()
         elif operation == 'permission':
-            if type(value.get('materials')) is not bool or type(value.get('notes')) is not bool:
-                raise ValueError('上传许可格式无效，请重新确认。')
-            target = recipient(self.connections.current())
-            if (value.get('model_target', LEGACY_RECIPIENT) != target
-                    or (value['notes'] or value['materials']) and not target):
-                raise ValueError('API 连接已变化，请刷新课程资料后重新确认上传许可。')
-            self.cancel()
-            if self.course:
-                set_grants(self.course, target, material_cloud=value['materials'], material_images_cloud=value['materials'])
-                write_json(self.library.root, self.course_path, self.course)
-            elif value['materials']:
-                raise ValueError('课程资料不可用，请恢复或重新关联后再允许课件上传。')
-            set_grants(self.manifest, target, notes_cloud=value['notes'])
-            write_manifest(self.library, self.manifest)
-            self.automatic = has_notes_grant(self.manifest) and not self.material_error
-            self.last_error = False
+            self.change_permission(value)
             self.view()
         elif operation == 'associate':
             self.cancel()
@@ -289,7 +319,12 @@ class KnowledgeWorker:
             self.sync_materials()
             self.view()
         elif operation == 'edit':
-            self.store.edit_note(value['id'], value['text'])
+            try:
+                self.store.edit_note(value['id'], value['text'])
+            except sqlite3.Error as exc:
+                if getattr(exc, 'sqlite_errorcode', 0) & 0xff in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise ValueError('本地笔记数据库正被占用，修改未保存。请保留编辑内容，等待其他写入结束后重试。') from exc
+                raise ValueError('本地笔记未能保存。请保留编辑内容，检查录音库写入权限和剩余空间后重试。') from exc
             self.notify({'type': 'note_saved', 'id': value['id'], 'request': value.get('request')})
             self.view()
         elif operation == 'export':

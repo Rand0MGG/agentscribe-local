@@ -187,8 +187,12 @@ class NativeUpdater(Owner):
                 error = str(exc)
             finally:
                 self._shutdown_finished.emit(error)
-        self.shutdown_job = Thread(target=run)
-        self.shutdown_job.start()
+        try:
+            self.shutdown_job = Thread(target=run)
+            self.shutdown_job.start()
+        except (OSError, RuntimeError) as exc:
+            self.shutdown_job = None
+            self.shutdown_complete.emit(f'无法启动更新准备任务，请稍后重试：{exc}')
 
     def _shutdown_done(self, error):
         self.shutdown_job.join()

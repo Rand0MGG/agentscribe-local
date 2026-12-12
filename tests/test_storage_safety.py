@@ -420,11 +420,14 @@ def test_preference_and_cleanup_double_failure_releases_locks_retry_and_exit(des
     assert desktop.library.root == destination and not desktop.migration_locks
     closed = []
     desktop.output.connect(lambda event: closed.append(event) if event.get('event') == 'closed' else None)
+    # The dispatcher is shared by tests. Restore its previous stopped flag
+    # after exercising the real quit path, so later wait loops still run.
+    monkeypatch.setattr(desktop.dispatcher, 'stopped', False)
     desktop.close()
     deadline = time.monotonic() + 5
     while not closed and time.monotonic() < deadline:
         desktop.dispatcher.process(.01)
-    assert closed
+    assert closed and desktop.dispatcher.stopped
 
 
 @pytest.mark.p2

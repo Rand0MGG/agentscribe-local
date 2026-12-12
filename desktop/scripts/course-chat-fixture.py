@@ -1,6 +1,8 @@
 """Local model boundary for the native course chat probe. No provider or credential access."""
 import asyncio
 import json
+import os
+import time
 from dataclasses import replace
 
 from langchain_core.messages import AIMessage
@@ -8,6 +10,37 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_deepseek import ChatDeepSeek
 
 from linguaflow.api_connections import APIConnections
+from linguaflow.knowledge.storage import KnowledgeStore
+
+edit_note = KnowledgeStore.edit_note
+view = KnowledgeStore.view
+
+
+def disconnect_once(self, identifier, text):
+    marker = self.root / '.disconnected'
+    if text == '断线时的草稿' and not marker.exists():
+        marker.touch()
+        os._exit(1)
+    return edit_note(self, identifier, text)
+
+
+KnowledgeStore.edit_note = disconnect_once
+
+
+def hold_permission_view(self):
+    # Let both windows submit a checkbox change against the very same view.
+    barrier = self.root / '.hold-view'
+    if barrier.exists():
+        (self.root / '.view-held').touch()
+        deadline = time.monotonic() + 15
+        while barrier.exists():
+            if time.monotonic() > deadline:
+                raise TimeoutError('Probe did not release the permission view')
+            time.sleep(.01)
+    return view(self)
+
+
+KnowledgeStore.view = hold_permission_view
 
 
 async def reply(self, messages, **kwargs):
