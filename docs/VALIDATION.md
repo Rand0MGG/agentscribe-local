@@ -2,6 +2,11 @@
 
 仅记录当前可核对的证据与限制；测试规则见 [TESTING](TESTING.md)，功能缺口见 [ROADMAP](ROADMAP.md)。历史逐轮记录已移至 [验证归档](archive/testing/VALIDATION_THROUGH_20261030.md)，不把旧通过数或“本地未提交”当作当前状态。
 
+## 2026-12-23 旧偏好与字段损坏启动恢复
+
+- R57，基线 `0038dfb`，Linux / Python 3.12 独立合成录音库，实际无音频 JSONL 后台启动。显式旧 INI 内容 `broken header\nsetting=1\n` 触发 `MissingSectionHeaderError`，合法 JSON `{"backend":[]}` 触发 `TypeError: unhashable type: 'list'`；两者均退出码 1，无 `ready` 或 `preferences-error`。追加 `--recover-preferences --persist-library` 并指定原库重试仍相同失败。原偏好和录音文件字节不变，未产生备份；未观察到录音丢失。
+- [旧配置解析](../linguaflow/settings_store.py#L147-L152)和[字段读取](../linguaflow/preferences.py#L60-L62)未进入[启动捕获](../linguaflow/desktop_service.py#L1051-L1067)的 `InvalidPreferences` 分支；[Electron](../desktop/electron/service.cjs#L58-L62)依赖该事件进入恢复提示。正常旧 INI 对照可启动；语法损坏 JSON `{bad` 对照发出恢复事件，恢复后正常退出，原录音不变且损坏文件留存备份。50 项相关无音频回归通过，守卫未记录音频导入。未运行 Windows/macOS 原生窗口或注册表、plist 故障场景。
+
 ## 2026-12-19 录音库迁移中断与重试
 
 - R56，基线 `0038dfb`。在 Linux / Python 3.12.16 合成库中，让复制子进程在两个进度点直接退出，不执行清理。写入校验记录前退出，原录音字节不变；同一目标因隐藏暂存目录被拒绝，另选空目录可以复制。
