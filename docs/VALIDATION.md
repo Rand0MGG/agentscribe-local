@@ -2,6 +2,11 @@
 
 仅记录当前可核对的证据与限制；测试规则见 [TESTING](TESTING.md)，功能缺口见 [ROADMAP](ROADMAP.md)。历史逐轮记录已移至 [验证归档](archive/testing/VALIDATION_THROUGH_20261030.md)，不把旧通过数或“本地未提交”当作当前状态。
 
+## 2026-12-24 无效录音库字段与静默切换
+
+- R58，基线 `0038dfb`，Linux / Python 3.12 隔离无音频 JSONL 后台：以合法 JSON 记录合成库路径，启动与 bootstrap 显示原库 1 条录音；将 `library_directory` 改成包含同一路径的数组后，后台仍发出 ready，bootstrap 却指向隔离数据目录中新建的空默认库，0 条录音，无偏好恢复事件。正常退出仍保留无效字段；还原字符串路径后原 1 条录音重新可见，原库文件摘要均不变。未观察到数据丢失。
+- [启动路径选择](../linguaflow/library_startup.py#L12-L26)把无效类型视为未配置，绕过 R48 的恢复入口；应保留原库、区分首次无配置与已保存字段损坏并明确提示，不静默切换。46 项相关无音频回归通过，2 项跳过，守卫无音频导入。未在 Windows/macOS 原生 UI 复现；本轮不改变程序。
+
 ## 2026-12-23 旧偏好与字段损坏启动恢复
 
 - R57，基线 `0038dfb`，Linux / Python 3.12 独立合成录音库，实际无音频 JSONL 后台启动。显式旧 INI 内容 `broken header\nsetting=1\n` 触发 `MissingSectionHeaderError`，合法 JSON `{"backend":[]}` 触发 `TypeError: unhashable type: 'list'`；两者均退出码 1，无 `ready` 或 `preferences-error`。追加 `--recover-preferences --persist-library` 并指定原库重试仍相同失败。原偏好和录音文件字节不变，未产生备份；未观察到录音丢失。
